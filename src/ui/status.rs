@@ -1,8 +1,9 @@
-//! Polished dark-mode top bar (with Practice/Game mode toggle) and bottom status bar UI.
+//! Polished dark-mode top bar (with Practice/Game mode toggle & Piano Isolation toggle)
+//! and jitter-free bottom status bar with fixed-position transport controls.
 
 use egui::{
     Align, Button, Color32, FontFamily, FontId, Layout, ProgressBar, RichText, Rounding, Stroke,
-    Ui, Vec2,
+    TextWrapMode, Ui, Vec2,
 };
 
 use crate::types::{midi_to_note_name, AppMode, AppState};
@@ -13,6 +14,7 @@ pub enum TopBarAction {
     None,
     LoadFile,
     SelectMode(AppMode),
+    TogglePianoIsolation(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +49,7 @@ pub fn format_duration(duration_secs: f32) -> String {
     format!("{mins:02}:{secs:02}")
 }
 
-/// Format a list of active target pitches (single note or chord).
+/// Format active target or playing pitches compactly so the readout stays concise and legible.
 pub fn format_target_notes(pitches: &[u8]) -> String {
     if pitches.is_empty() {
         return "—".to_string();
@@ -55,9 +57,13 @@ pub fn format_target_notes(pitches: &[u8]) -> String {
     if pitches.len() == 1 {
         return midi_to_note_name(pitches[0]);
     }
-    let names: Vec<String> = pitches.iter().map(|&p| midi_to_note_name(p)).collect();
-    let highest = *pitches.iter().max().unwrap();
-    format!("{} ({})", names.join(" + "), midi_to_note_name(highest))
+    if pitches.len() <= 3 {
+        let names: Vec<String> = pitches.iter().map(|&p| midi_to_note_name(p)).collect();
+        return names.join(" · ");
+    }
+    let first_two: Vec<String> = pitches.iter().take(2).map(|&p| midi_to_note_name(p)).collect();
+    let highest = midi_to_note_name(*pitches.iter().max().unwrap());
+    format!("{} · … · {highest}", first_two.join(" · "))
 }
 
 fn primary_button(label: &str) -> Button<'_> {
@@ -70,7 +76,7 @@ fn primary_button(label: &str) -> Button<'_> {
     .fill(theme::ACCENT)
     .stroke(Stroke::new(1.0_f32, theme::ACCENT_HOVER))
     .rounding(Rounding::same(theme::BUTTON_ROUNDING))
-    .min_size(Vec2::new(106.0, 32.0))
+    .min_size(Vec2::new(112.0, 34.0))
 }
 
 fn demo_button(label: &str) -> Button<'_> {
@@ -78,7 +84,7 @@ fn demo_button(label: &str) -> Button<'_> {
         .fill(Color32::from_rgba_unmultiplied(0x9e, 0xce, 0x6a, 28))
         .stroke(Stroke::new(1.0_f32, theme::SUCCESS))
         .rounding(Rounding::same(theme::BUTTON_ROUNDING))
-        .min_size(Vec2::new(96.0, 32.0))
+        .min_size(Vec2::new(104.0, 34.0))
 }
 
 fn danger_button(label: &str) -> Button<'_> {
@@ -91,7 +97,7 @@ fn danger_button(label: &str) -> Button<'_> {
     .fill(theme::ERROR)
     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xff, 0x99, 0xac)))
     .rounding(Rounding::same(theme::BUTTON_ROUNDING))
-    .min_size(Vec2::new(92.0, 32.0))
+    .min_size(Vec2::new(104.0, 34.0))
 }
 
 fn secondary_button(label: &str) -> Button<'_> {
@@ -99,7 +105,7 @@ fn secondary_button(label: &str) -> Button<'_> {
         .fill(theme::SURFACE)
         .stroke(Stroke::new(1.0_f32, theme::BORDER))
         .rounding(Rounding::same(theme::BUTTON_ROUNDING))
-        .min_size(Vec2::new(72.0, 32.0))
+        .min_size(Vec2::new(72.0, 34.0))
 }
 
 fn mode_tab_button(label: &str, selected: bool) -> Button<'_> {
@@ -123,16 +129,19 @@ fn mode_tab_button(label: &str, selected: bool) -> Button<'_> {
     }
 }
 
-/// Draw top bar: app title, Practice/Game mode toggle, Load Audio button, file metadata, status/progress.
+/// Draw top bar: app title, Practice/Game mode toggle, Load Audio button, AI Piano Isolation toggle,
+/// file metadata, and analysis stage progress bar.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_top_bar(
     ui: &mut Ui,
     state: &AppState,
     mode: AppMode,
+    isolate_piano: bool,
     is_demo_playing: bool,
     is_waiting_for_hit: bool,
     file_name: Option<&str>,
     duration_secs: Option<f32>,
+    analysis_stage: &str,
     transcription_progress: f32,
     note_count: usize,
 ) -> TopBarAction {
@@ -184,6 +193,19 @@ pub fn draw_top_bar(
 
             ui.add_space(6.0);
 
+            let mut iso = isolate_piano;
+            if ui
+                .add_enabled(!busy, egui::Checkbox::new(&mut iso, "AI Piano Isolation"))
+                .on_hover_text(
+                    "Use HTDemucs neural stem separation to strip vocals, drums, and bass before transcribing piano (slower, much more accurate on full songs)",
+                )
+                .changed()
+            {
+                action = TopBarAction::TogglePianoIsolation(iso);
+            }
+
+            ui.add_space(6.0);
+
             match (file_name, duration_secs) {
                 (Some(name), Some(dur)) => {
                     egui::Frame::none()
@@ -193,24 +215,29 @@ pub fn draw_top_bar(
                         .inner_margin(egui::Margin::symmetric(10.0, 5.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(name).color(theme::TEXT).size(13.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(name).color(theme::TEXT).size(12.5),
+                                    )
+                                    .wrap_mode(TextWrapMode::Truncate),
+                                );
                                 ui.label(RichText::new("·").color(theme::TEXT_MUTED));
                                 ui.label(
                                     RichText::new(format_duration(dur))
-                                        .font(FontId::new(12.5, FontFamily::Monospace))
+                                        .font(FontId::new(12.0, FontFamily::Monospace))
                                         .color(theme::TEXT_MUTED),
                                 );
                             });
                         });
                 }
                 (Some(name), None) => {
-                    ui.label(RichText::new(name).color(theme::TEXT).size(13.0));
+                    ui.label(RichText::new(name).color(theme::TEXT).size(12.5));
                 }
                 _ => {
                     ui.label(
-                        RichText::new("WAV, MP3, or FLAC — local & offline")
+                        RichText::new("WAV, MP3, or FLAC")
                             .color(theme::TEXT_MUTED)
-                            .size(12.5),
+                            .size(12.0),
                     );
                 }
             }
@@ -232,9 +259,14 @@ pub fn draw_top_bar(
             ui.add_space(8.0);
             let frac = transcription_progress.clamp(0.0, 1.0);
             let pct = (frac * 100.0).round() as u32;
+            let stage_label = if analysis_stage.is_empty() {
+                "Analyzing audio..."
+            } else {
+                analysis_stage
+            };
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("Transcribing audio... {pct}%"))
+                    RichText::new(format!("{stage_label} ({pct}%)"))
                         .color(theme::ACCENT)
                         .size(12.5),
                 );
@@ -277,10 +309,10 @@ fn draw_status_pill(
     } else {
         match state {
             AppState::Idle => ("Idle".to_string(), theme::TEXT_MUTED),
-            AppState::LoadingAudio => ("Decoding audio...".to_string(), theme::ACCENT),
+            AppState::LoadingAudio => ("Decoding...".to_string(), theme::ACCENT),
             AppState::Transcribing => {
                 let pct = (transcription_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
-                (format!("Transcribing {pct}%"), theme::ACCENT)
+                (format!("Analyzing {pct}%"), theme::ACCENT)
             }
             AppState::ReadyToPractice => (format!("Ready · {note_count} notes"), theme::SUCCESS),
             AppState::Practicing => match mode {
@@ -332,7 +364,8 @@ pub struct StatusBarView<'a> {
     pub score_scale: f32,
 }
 
-/// Draw bottom status bar: large target note, animated score, transport controls, feedback, progress.
+/// Draw bottom status bar with FIXED-POSITION controls on the left so buttons NEVER shift
+/// when note names, chords, or score animations change.
 pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction {
     let mut action = StatusBarAction::None;
 
@@ -343,78 +376,22 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
     let is_active = matches!(view.state, AppState::Practicing);
 
     theme::panel_frame().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            // Large target note readout
-            ui.vertical(|ui| {
-                let caption = if view.is_demo_playing {
-                    "NOW PLAYING"
-                } else {
-                    "TARGET NOTE"
-                };
-                ui.label(
-                    RichText::new(caption)
-                        .color(theme::TEXT_MUTED)
-                        .size(10.5)
-                        .strong(),
-                );
-                let target_text = if !view.is_demo_playing && view.completed && view.total_steps > 0
-                {
-                    "Complete".to_string()
-                } else {
-                    format_target_notes(view.target_pitches)
-                };
-                let target_color = if view.is_demo_playing || (view.completed && view.total_steps > 0)
-                {
-                    theme::SUCCESS
-                } else {
-                    theme::ACCENT
-                };
-                ui.label(
-                    RichText::new(target_text)
-                        .font(FontId::new(24.0, FontFamily::Monospace))
-                        .color(target_color)
-                        .strong(),
-                );
-            });
-
-            ui.add_space(18.0);
-            ui.separator();
-            ui.add_space(14.0);
-
-            // Animated score readout
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(if view.is_demo_playing { "NOTES" } else { "SCORE" })
-                        .color(theme::TEXT_MUTED)
-                        .size(10.5)
-                        .strong(),
-                );
-                let score_size = (22.0 * view.score_scale.clamp(1.0, 1.35)).min(30.0);
-                let score_color = if view.score_scale > 1.02 {
-                    theme::SUCCESS
-                } else {
-                    theme::TEXT
-                };
-                ui.label(
-                    RichText::new(format!("{}/{}", view.hits, view.total_steps))
-                        .font(FontId::new(score_size, FontFamily::Monospace))
-                        .color(score_color)
-                        .strong(),
-                );
-            });
-
-            ui.add_space(18.0);
-            ui.separator();
-            ui.add_space(14.0);
-
-            // Mode-aware transport controls
-            ui.vertical(|ui| {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
+        ui.horizontal_centered(|ui| {
+            // 1. FIXED-LEFT TRANSPORT CONTROLS — position never moves!
+            ui.allocate_ui_with_layout(
+                Vec2::new(340.0, 44.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
                     if view.is_demo_playing {
                         if ui.add(danger_button("Stop Demo")).clicked() {
                             action = StatusBarAction::StopDemo;
                         }
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Playing transcribed piano...")
+                                .color(theme::SUCCESS)
+                                .size(12.5),
+                        );
                     } else if is_active {
                         if ui.add(danger_button("Stop")).clicked() {
                             action = StatusBarAction::StopSession;
@@ -443,7 +420,7 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
                             if ui
                                 .add_enabled(can_start, demo_button("Play Demo"))
                                 .on_hover_text(
-                                    "Let the computer play the transcribed notes so you can hear the analysis",
+                                    "Hear the computer play the transcribed piano notes",
                                 )
                                 .clicked()
                             {
@@ -456,55 +433,113 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
                             }
                         }
                     }
+                },
+            );
 
-                    if !view.is_demo_playing {
-                        ui.add_space(6.0);
-                        let mut tol = view.allow_semitone_tolerance;
-                        if ui
-                            .checkbox(&mut tol, "±1 semitone")
-                            .on_hover_text(
-                                "Allow ±1 semitone pitch tolerance instead of exact MIDI match",
-                            )
-                            .changed()
-                        {
-                            action = StatusBarAction::ToggleSemitoneTolerance(tol);
-                        }
-                    }
-                });
-            });
+            ui.separator();
 
-            // Right-aligned feedback + progress bar
+            // 2. FIXED-WIDTH TARGET / NOW PLAYING READOUT (truncated cleanly, zero reflow)
+            ui.allocate_ui_with_layout(
+                Vec2::new(190.0, 44.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.label(
+                        RichText::new(if view.is_demo_playing {
+                            "PLAYING"
+                        } else {
+                            "TARGET NOTE"
+                        })
+                        .color(theme::TEXT_MUTED)
+                        .size(10.0)
+                        .strong(),
+                    );
+                    let target_text =
+                        if !view.is_demo_playing && view.completed && view.total_steps > 0 {
+                            "Complete".to_string()
+                        } else {
+                            format_target_notes(view.target_pitches)
+                        };
+                    let target_color =
+                        if view.is_demo_playing || (view.completed && view.total_steps > 0) {
+                            theme::SUCCESS
+                        } else {
+                            theme::ACCENT
+                        };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(target_text)
+                                .font(FontId::new(20.0, FontFamily::Monospace))
+                                .color(target_color)
+                                .strong(),
+                        )
+                        .wrap_mode(TextWrapMode::Truncate),
+                    );
+                },
+            );
+
+            ui.separator();
+
+            // 3. FIXED-WIDTH ANIMATED SCORE READOUT (pop animation stays inside fixed box)
+            ui.allocate_ui_with_layout(
+                Vec2::new(105.0, 44.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.label(
+                        RichText::new(if view.is_demo_playing { "NOTES" } else { "SCORE" })
+                            .color(theme::TEXT_MUTED)
+                            .size(10.0)
+                            .strong(),
+                    );
+                    let score_size = (20.0 * view.score_scale.clamp(1.0, 1.25)).min(25.0);
+                    let score_color = if view.score_scale > 1.02 {
+                        theme::SUCCESS
+                    } else {
+                        theme::TEXT
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{}/{}", view.hits, view.total_steps))
+                                .font(FontId::new(score_size, FontFamily::Monospace))
+                                .color(score_color)
+                                .strong(),
+                        )
+                        .wrap_mode(TextWrapMode::Truncate),
+                    );
+                },
+            );
+
+            // 4. RIGHT-ALIGNED FEEDBACK, TOLERANCE & PROGRESS
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        if view.is_demo_playing {
-                            ui.label(
-                                RichText::new("Audio preview: computer playing transcribed notes")
-                                    .color(theme::SUCCESS)
-                                    .size(12.0),
-                            );
-                        } else {
-                            ui.label(
-                                RichText::new("Last detected:")
-                                    .color(theme::TEXT_MUTED)
-                                    .size(12.5),
-                            );
+                        if !view.is_demo_playing {
+                            let mut tol = view.allow_semitone_tolerance;
+                            if ui
+                                .checkbox(&mut tol, "±1 semitone")
+                                .on_hover_text(
+                                    "Allow ±1 semitone pitch tolerance instead of exact MIDI match",
+                                )
+                                .changed()
+                            {
+                                action = StatusBarAction::ToggleSemitoneTolerance(tol);
+                            }
+                            ui.add_space(8.0);
                             if let Some(fb) = view.last_feedback {
                                 let note_name = midi_to_note_name(fb.pitch);
                                 let (tag, color) = match fb.outcome {
-                                    FeedbackOutcome::Correct => ("✓ correct", theme::SUCCESS),
-                                    FeedbackOutcome::Wrong => ("× wrong", theme::ERROR),
+                                    FeedbackOutcome::Correct => ("✓", theme::SUCCESS),
+                                    FeedbackOutcome::Wrong => ("×", theme::ERROR),
                                 };
                                 ui.label(
-                                    RichText::new(format!("{note_name}  {tag}"))
-                                        .font(FontId::new(13.0, FontFamily::Monospace))
+                                    RichText::new(format!("Mic: {note_name} {tag}"))
+                                        .font(FontId::new(12.5, FontFamily::Monospace))
                                         .color(color)
                                         .strong(),
                                 );
                             } else {
                                 ui.label(
-                                    RichText::new("—")
-                                        .font(FontId::new(13.0, FontFamily::Monospace))
+                                    RichText::new("Mic: —")
+                                        .font(FontId::new(12.5, FontFamily::Monospace))
                                         .color(theme::TEXT_MUTED),
                                 );
                             }
@@ -524,7 +559,7 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
                             ProgressBar::new(progress)
                                 .fill(bar_color)
                                 .desired_width(210.0)
-                                .desired_height(14.0)
+                                .desired_height(13.0)
                                 .rounding(Rounding::same(5.0))
                                 .text(format!(
                                     "{} / {}",
@@ -557,6 +592,7 @@ mod tests {
     fn format_target_notes_single_and_chord() {
         assert_eq!(format_target_notes(&[]), "—");
         assert_eq!(format_target_notes(&[60]), "C4");
-        assert_eq!(format_target_notes(&[60, 64, 67]), "C4 + E4 + G4 (G4)");
+        assert_eq!(format_target_notes(&[60, 64, 67]), "C4 · E4 · G4");
+        assert_eq!(format_target_notes(&[48, 60, 64, 67]), "C3 · C4 · … · G4");
     }
 }

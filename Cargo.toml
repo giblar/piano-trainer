@@ -14,6 +14,7 @@ egui = "0.29"
 rfd = "0.14"
 symphonia = { version = "0.5", features = ["mp3", "wav", "pcm", "flac"] }
 basic-pitch-rs = { version = "0.2", default-features = false, features = ["tract", "bundled-model"] }
+stem-splitter-core = { version = "1.3", default-features = false }
 pitch-detection = "0.3"
 anyhow = "1.0"
 thiserror = "1.0"

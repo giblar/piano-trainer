@@ -1,6 +1,8 @@
-//! Audio-to-note transcription powered by `basic-pitch-rs` (pure Rust port of Spotify Basic Pitch).
+//! Audio-to-note transcription powered by `basic-pitch-rs` with optional HTDemucs
+//! AI piano isolation and piano-specific post-processing refinement.
 
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -9,19 +11,26 @@ use anyhow::{Context, Result};
 use basic_pitch::constants::AUDIO_SAMPLE_RATE;
 use basic_pitch::model::{Backend, TractBackend};
 use basic_pitch::window::window_count;
-use basic_pitch::{BasicPitch, Posteriorgrams};
+use basic_pitch::{BasicPitch, NoteParams, Posteriorgrams};
 
+use crate::audio::loader;
+use crate::transcription::isolate;
+use crate::transcription::refine::{
+    piano_note_params, refine_piano_notes, soft_piano_note_params, RawTranscribedNote,
+};
 use crate::types::{AudioData, NoteEvent, PIANO_MAX_MIDI, PIANO_MIN_MIDI};
 
 /// Sample rate expected by Basic Pitch (22,050 Hz).
 pub const TARGET_SAMPLE_RATE: u32 = AUDIO_SAMPLE_RATE;
 
-/// Progress and completion events emitted by a background transcription thread.
+/// Progress and completion events emitted by a background transcription/analysis thread.
 #[derive(Debug, Clone)]
 pub enum TranscriptionEvent {
-    /// Progress fraction in `0.0..=1.0`.
-    Progress(f32),
-    /// Transcription completed with piano-range notes sorted by `start_time_ms`.
+    /// Decoded source duration (seconds) reported as soon as audio loads.
+    LoadedDuration(f32),
+    /// Progress fraction in `0.0..=1.0` with human-readable stage label.
+    Progress { fraction: f32, stage: String },
+    /// Transcription completed with refined piano-range notes sorted by `start_time_ms`.
     Finished(Vec<NoteEvent>),
     /// Transcription failed with an error message.
     Failed(String),
@@ -45,9 +54,7 @@ pub fn resample_mono(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> 
     let out_len = ((samples.len() as f64) * ratio).round().max(1.0) as usize;
     let mut out = Vec::with_capacity(out_len);
 
-    // Cutoff frequency for anti-aliasing when downsampling.
     let cutoff = ratio.min(1.0);
-    // Half-width of the windowed sinc kernel in input samples.
     let half_taps: i64 = if ratio < 1.0 {
         (8.0 / cutoff).ceil() as i64
     } else {
@@ -76,7 +83,6 @@ pub fn resample_mono(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> 
                 let px = pi * cutoff * x;
                 px.sin() / px
             };
-            // Hann window over [-half_taps, +half_taps]
             let window = 0.5 * (1.0 + (pi * x / half_taps_f).cos());
             let w = sinc * window * cutoff;
             let sample = samples[idx as usize];
@@ -99,6 +105,7 @@ pub fn resample_mono(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> 
 
 /// Filter notes to the 88-key piano range (MIDI 21..=108), sanitize values,
 /// and sort by `start_time_ms` ascending (tie-breaking by `pitch` ascending).
+#[allow(dead_code)]
 pub fn filter_and_sort_notes(notes: Vec<NoteEvent>) -> Vec<NoteEvent> {
     let mut filtered: Vec<NoteEvent> = notes
         .into_iter()
@@ -120,14 +127,15 @@ pub fn filter_and_sort_notes(notes: Vec<NoteEvent>) -> Vec<NoteEvent> {
     filtered
 }
 
-fn convert_basic_pitch_note(note: &basic_pitch::NoteEvent) -> NoteEvent {
+fn to_raw_note(note: &basic_pitch::NoteEvent) -> RawTranscribedNote {
     let start_ms = (note.start_s.max(0.0) * 1000.0).round() as u64;
     let end_ms = (note.end_s.max(0.0) * 1000.0).round() as u64;
-    NoteEvent {
+    RawTranscribedNote {
         pitch: note.pitch,
         start_time_ms: start_ms,
         end_time_ms: end_ms.max(start_ms),
         velocity: note.amplitude.clamp(0.0, 1.0),
+        pitch_bends: note.pitch_bends.clone(),
     }
 }
 
@@ -148,13 +156,12 @@ impl<B: Backend> Backend for ProgressBackend<B> {
         } else {
             (done as f32 / self.total_windows as f32).clamp(0.0, 1.0)
         };
-        // Reserve 0.05..0.95 for model window inference.
         (self.on_progress)(0.05 + frac * 0.90);
         Ok(result)
     }
 }
 
-/// Synchronously transcribe `audio` into piano-range [`NoteEvent`]s sorted by start time,
+/// Synchronously transcribe `audio` into refined piano-range [`NoteEvent`]s sorted by start time,
 /// invoking `on_progress` with values in `0.0..=1.0`.
 pub fn transcribe_audio_with_progress<F>(audio: &AudioData, on_progress: F) -> Result<Vec<NoteEvent>>
 where
@@ -183,24 +190,127 @@ where
     let threads = thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
     let transcriber = BasicPitch::with_backend(backend).with_threads(threads);
 
+    // Run inference once, then decode using piano-tuned NoteParams.
+    let strict_params: NoteParams = piano_note_params();
     let transcription = transcriber
-        .transcribe(&resampled)
+        .transcribe_with(&resampled, &strict_params)
         .context("Basic Pitch inference failed")?;
 
-    let raw_notes: Vec<NoteEvent> = transcription
-        .notes
-        .iter()
-        .map(convert_basic_pitch_note)
-        .collect();
+    let mut notes = refine_piano_notes(transcription.notes.iter().map(to_raw_note).collect());
 
-    let notes = filter_and_sort_notes(raw_notes);
+    // If strict piano onset thresholds yielded nothing (e.g. very soft/ambient solo recording),
+    // re-decode the already-computed posteriorgrams with gentler thresholds without re-running NN!
+    if notes.is_empty() {
+        let soft_raw = transcription
+            .decode_notes(&soft_piano_note_params())
+            .context("Basic Pitch fallback decode failed")?;
+        notes = refine_piano_notes(soft_raw.iter().map(to_raw_note).collect());
+    }
+
     progress(1.0);
     Ok(notes)
 }
 
-/// Spawn transcription on a background thread so the GUI stays responsive.
-///
-/// Optionally calls `wake_ui` whenever a progress or completion event is emitted.
+/// Spawn the complete background analysis pipeline for a local audio file:
+/// 1. Decode audio file (`WAV`, `MP3`, `FLAC`) and report duration.
+/// 2. If `isolate_piano` is enabled, run HTDemucs AI stem separation (`Stem::Other`) to strip
+///    vocals, drums, and bass (falling back to offline piano-band DSP if model is unavailable).
+/// 3. Transcribe isolated piano audio with piano-tuned Basic Pitch + harmonic/pitch-stability refinement.
+pub fn spawn_full_analysis(
+    path: PathBuf,
+    isolate_piano: bool,
+    wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> mpsc::Receiver<TranscriptionEvent> {
+    let (tx, rx) = mpsc::channel();
+
+    thread::Builder::new()
+        .name("piano-analyzer".to_string())
+        .spawn(move || {
+            let emit = |ev: TranscriptionEvent| {
+                let _ = tx.send(ev);
+                if let Some(wake) = &wake_ui {
+                    wake();
+                }
+            };
+
+            emit(TranscriptionEvent::Progress {
+                fraction: 0.02,
+                stage: "Decoding audio file...".to_string(),
+            });
+
+            let decoded = match loader::load_audio(&path) {
+                Ok(audio) => audio,
+                Err(err) => {
+                    emit(TranscriptionEvent::Failed(err.to_string()));
+                    return;
+                }
+            };
+
+            emit(TranscriptionEvent::LoadedDuration(decoded.duration_secs));
+
+            // Stage 1: Piano isolation (0.05..0.60 when enabled).
+            let (analysis_audio, bp_start, bp_span) = if isolate_piano {
+                let tx_iso = tx.clone();
+                let wake_iso = wake_ui.clone();
+                match isolate::isolate_piano_stem(&path, move |stage, p| {
+                    let _ = tx_iso.send(TranscriptionEvent::Progress {
+                        fraction: 0.05 + p.clamp(0.0, 1.0) * 0.55,
+                        stage: stage.to_string(),
+                    });
+                    if let Some(wake) = &wake_iso {
+                        wake();
+                    }
+                }) {
+                    Ok(isolated) => (isolated, 0.60_f32, 0.36_f32),
+                    Err(err) => {
+                        eprintln!(
+                            "AI piano isolation unavailable ({err}); falling back to offline DSP band filter"
+                        );
+                        emit(TranscriptionEvent::Progress {
+                            fraction: 0.12,
+                            stage: "Offline mode: filtering piano band (DSP)...".to_string(),
+                        });
+                        (isolate::condition_piano_band(&decoded), 0.15_f32, 0.80_f32)
+                    }
+                }
+            } else {
+                emit(TranscriptionEvent::Progress {
+                    fraction: 0.08,
+                    stage: "Conditioning piano frequency band...".to_string(),
+                });
+                (isolate::condition_piano_band(&decoded), 0.10_f32, 0.85_f32)
+            };
+
+            // Stage 2: Piano-tuned Basic Pitch + refinement.
+            let tx_bp = tx.clone();
+            let wake_bp = wake_ui.clone();
+            let result = transcribe_audio_with_progress(&analysis_audio, move |p| {
+                let stage = if p >= 0.98 {
+                    "Refining piano notes (de-ghosting & stability filter)...".to_string()
+                } else {
+                    "Transcribing piano notes...".to_string()
+                };
+                let _ = tx_bp.send(TranscriptionEvent::Progress {
+                    fraction: (bp_start + p.clamp(0.0, 1.0) * bp_span).min(0.99),
+                    stage,
+                });
+                if let Some(wake) = &wake_bp {
+                    wake();
+                }
+            });
+
+            match result {
+                Ok(notes) => emit(TranscriptionEvent::Finished(notes)),
+                Err(err) => emit(TranscriptionEvent::Failed(err.to_string())),
+            }
+        })
+        .expect("failed to spawn analysis thread");
+
+    rx
+}
+
+/// Spawn transcription directly on already-decoded [`AudioData`] (used in unit tests).
+#[cfg(test)]
 pub fn spawn_transcription(
     audio: AudioData,
     wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -213,7 +323,10 @@ pub fn spawn_transcription(
             let tx_progress = tx.clone();
             let wake_progress = wake_ui.clone();
             let result = transcribe_audio_with_progress(&audio, move |p| {
-                let _ = tx_progress.send(TranscriptionEvent::Progress(p));
+                let _ = tx_progress.send(TranscriptionEvent::Progress {
+                    fraction: p,
+                    stage: "Transcribing piano notes...".to_string(),
+                });
                 if let Some(wake) = &wake_progress {
                     wake();
                 }
@@ -326,12 +439,13 @@ mod tests {
 
         for ev in rx {
             match ev {
-                TranscriptionEvent::Progress(_) => saw_progress = true,
+                TranscriptionEvent::Progress { .. } => saw_progress = true,
                 TranscriptionEvent::Finished(notes) => {
                     finished_notes = Some(notes);
                     break;
                 }
                 TranscriptionEvent::Failed(err) => panic!("unexpected error: {err}"),
+                TranscriptionEvent::LoadedDuration(_) => {}
             }
         }
 
@@ -346,7 +460,6 @@ mod tests {
         let sr = 44_100u32;
         let duration_secs = 180.0_f32;
         let total_samples = (sr as f32 * duration_secs) as usize;
-        // Synthesize a 3-minute repeating C-major arpeggio at 44.1 kHz.
         let freqs = [261.63_f32, 329.63, 392.0, 523.25];
         let samples: Vec<f32> = (0..total_samples)
             .map(|i| {

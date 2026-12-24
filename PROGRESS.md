@@ -56,3 +56,9 @@
 - [x] Demo Auto-Play mode with built-in polyphonic piano synth (`audio/synth.rs`) synced to highway & keyboard
 - [x] End-of-game results screen (score, accuracy %, Play Again button)
 - [x] Unit tests for highway timing math, piano synth, Wait-for-Note pausing, and Demo sync
+
+## Phase 10: UI Stability & AI Piano Isolation
+- [x] Fixed bottom bar layout jitter (anchored transport controls on left + fixed-width Target/Playing & Score containers)
+- [x] Integrated Meta HTDemucs neural stem separation (`stem-splitter-core`) to isolate piano (`Stem::Other`) and strip vocals, drums, and bass
+- [x] Added piano-focused Basic Pitch tuning & post-processing (`src/transcription/refine.rs`: pitch-stability vocal rejection, harmonic overtone de-ghosting, weak bleed floor, stutter merge, 5-note chord cap)
+- [x] Added offline DSP piano-band fallback & verified live HTDemucs ONNX inference + model caching

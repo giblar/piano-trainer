@@ -1,6 +1,7 @@
 # Known Issues
 
-- [ ] Transcription accuracy may degrade on full-band pop songs (vocals/drums/bass interfere because stem separation is out of MVP scope).
+- [ ] Full-band songs now run through HTDemucs (`Stem::Other`) when `AI Piano Isolation` is enabled, removing vocals, drums, and bass; however, acoustic/electric guitars or synths also live in the `Other` stem alongside piano, so tracks heavily dominated by guitar/synth may still include some non-piano harmonic notes (partially mitigated by pitch-bend stability and overtone filtering).
+- [ ] First-time use of `AI Piano Isolation` downloads the verified HTDemucs ONNX model (~200 MB) once to the local OS cache; thereafter it runs 100% offline. Analysis of a full 3-minute song with HTDemucs on CPU takes longer than raw Basic Pitch (typically ~1–2 minutes in `--release`), which is expected for neural stem separation.
 - [ ] Microphone latency and sensitivity vary by hardware and room acoustics; default `rms_threshold` (0.015) and `confidence_threshold` (0.7) may need tuning for very quiet or distant pianos.
 - [ ] On Linux, `cpal`'s ALSA backend requires `libasound2-dev` (`alsa.pc`) to compile; the default Linux build therefore uses pure-Rust native PulseAudio protocol (`pulseaudio` crate) which works with both PulseAudio and PipeWire-Pulse. Systems using pure ALSA without PulseAudio/PipeWire should install `libasound2-dev` and build with `--features cpal-alsa`.
 - [ ] Real-time microphone pitch detection is monophonic (McLeod Pitch Method); when a transcribed step is a chord, all chord keys are highlighted blue and playing the highest note (melody note) advances the step.

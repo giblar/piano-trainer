@@ -1,14 +1,15 @@
 # TODO
 
-## Completed: Phase 9 — Falling Notes Game Mode + Demo Auto-Play & Wait-for-Note Pausing
-- [x] Extract shared comparison helpers (`pitch_matches`, `is_within_timing_window`, `is_past_miss_window`, `is_in_cooldown`) in `src/engine/comparator.rs`
-- [x] Implement pure `GameEngine` (`src/engine/game.rs`) with Wait-for-Note pausing (blocks stop on the hit line until matching mic input or Skip), monotonic visual animation clock, Demo sync, and accuracy/results tracking
-- [x] Implement pure-Rust polyphonic piano synthesizer & audio playback stream (`src/audio/synth.rs`) for Demo Auto-Play via PulseAudio/PipeWire-Pulse (Linux default) and `cpal` (Windows/macOS / `--features cpal-alsa`)
-- [x] Add `Play Demo` / `Stop Demo` and `Skip` controls in Game Mode bottom bar (`src/ui/status.rs`) and `Play <Note> to continue` / `AUTO-PLAY DEMO` HUD indicators in `src/ui/highway.rs`
-- [x] Verify 40/40 unit & integration tests passing with zero warnings
+## Completed: Phase 10 — UI Stability & AI Piano Isolation
+- [x] Fix bottom bar button shifting by placing transport controls in a fixed-left container and giving Target/Playing & Score fixed-width truncated layouts (`src/ui/status.rs`)
+- [x] Integrate HTDemucs AI stem separation (`stem-splitter-core`, `Stem::Other`) in `src/transcription/isolate.rs` with smooth monotonic progress reporting and automatic offline DSP fallback
+- [x] Add `AI Piano Isolation` toggle (enabled by default) in the top bar
+- [x] Implement piano note refinement pipeline (`src/transcription/refine.rs`): pitch-bend stability filter, harmonic overtone ghost suppression (+12/+19/+24), adaptive velocity floor, micro-stutter merge, and 5-note chord polyphony cap
+- [x] Verify live HTDemucs ONNX model download/caching and CPU stem separation end-to-end
+- [x] Verify all 45 unit/integration tests pass with zero compiler warnings
 
 ## Post-MVP Backlog (Future)
+- [ ] Optional transcription JSON cache on disk (`serde_json`) to skip re-analyzing previously loaded songs
 - [ ] Configurable look-ahead speed slider and optional Timed vs Wait-for-Note toggle in Game Mode
-- [ ] Optional transcription JSON cache on disk (`serde_json`) to skip re-transcribing the same audio file
 - [ ] Interactive microphone gain / RMS threshold calibration slider
 - [ ] Polyphonic microphone pitch detection

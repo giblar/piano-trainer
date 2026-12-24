@@ -1,18 +1,17 @@
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
-use std::thread;
 use std::time::Duration;
 
 use eframe::egui;
 
-use crate::audio::loader::{self, SUPPORTED_EXTENSIONS};
+use crate::audio::loader::SUPPORTED_EXTENSIONS;
 use crate::audio::mic::{MicEvent, MicSession};
 use crate::audio::synth::{DemoPlaybackSession, DEMO_LEAD_IN_MS};
 use crate::engine::comparator::{ComparatorConfig, ComparisonOutcome, NoteComparator};
 use crate::engine::game::{GameEngine, GameHitOutcome};
 use crate::pitch::detector::PitchDetectorConfig;
 use crate::transcription::basic_pitch::{self, TranscriptionEvent};
-use crate::types::{AppMode, AppState, AudioData, NoteEvent};
+use crate::types::{AppMode, AppState, NoteEvent};
 use crate::ui::anim::PianoAnimState;
 use crate::ui::highway::{paint_highway, ResultsAction, DEFAULT_LOOK_AHEAD_MS};
 use crate::ui::piano::{compute_keyboard_layout, draw_piano, paint_piano_in_rect};
@@ -22,16 +21,13 @@ use crate::ui::status::{
 };
 use crate::ui::theme;
 
-enum LoadEvent {
-    Loaded(AudioData),
-    Failed(String),
-}
-
 pub struct PianoTrainerApp {
     pub state: AppState,
     mode: AppMode,
+    isolate_piano: bool,
     file_name: Option<String>,
     duration_secs: Option<f32>,
+    analysis_stage: String,
     transcription_progress: f32,
     raw_notes: Vec<NoteEvent>,
     comparator: Option<NoteComparator>,
@@ -46,7 +42,6 @@ pub struct PianoTrainerApp {
     allow_semitone_tolerance: bool,
     last_feedback: Option<LastFeedback>,
     piano_anim: PianoAnimState,
-    load_rx: Option<mpsc::Receiver<LoadEvent>>,
     transcription_rx: Option<mpsc::Receiver<TranscriptionEvent>>,
     mic_session: Option<MicSession>,
     mic_rx: Option<mpsc::Receiver<MicEvent>>,
@@ -57,8 +52,10 @@ impl Default for PianoTrainerApp {
         Self {
             state: AppState::Idle,
             mode: AppMode::Practice,
+            isolate_piano: true,
             file_name: None,
             duration_secs: None,
+            analysis_stage: String::new(),
             transcription_progress: 0.0,
             raw_notes: Vec::new(),
             comparator: None,
@@ -70,7 +67,6 @@ impl Default for PianoTrainerApp {
             allow_semitone_tolerance: false,
             last_feedback: None,
             piano_anim: PianoAnimState::default(),
-            load_rx: None,
             transcription_rx: None,
             mic_session: None,
             mic_rx: None,
@@ -125,30 +121,22 @@ impl PianoTrainerApp {
             .file_name()
             .map(|n| n.to_string_lossy().to_string());
         self.duration_secs = None;
+        self.analysis_stage = "Decoding audio file...".to_string();
         self.transcription_progress = 0.0;
         self.raw_notes.clear();
         self.comparator = None;
         self.game = None;
         self.last_feedback = None;
         self.piano_anim.clear();
-        self.transcription_rx = None;
         self.state = AppState::LoadingAudio;
 
-        let (tx, rx) = mpsc::channel();
         let wake_ctx = ctx.clone();
-        thread::Builder::new()
-            .name("audio-loader".to_string())
-            .spawn(move || {
-                let ev = match loader::load_audio(&path) {
-                    Ok(audio) => LoadEvent::Loaded(audio),
-                    Err(err) => LoadEvent::Failed(err.to_string()),
-                };
-                let _ = tx.send(ev);
-                wake_ctx.request_repaint();
-            })
-            .expect("failed to spawn audio loader thread");
-
-        self.load_rx = Some(rx);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_ctx.request_repaint());
+        self.transcription_rx = Some(basic_pitch::spawn_full_analysis(
+            path,
+            self.isolate_piano,
+            Some(wake),
+        ));
     }
 
     fn switch_mode(&mut self, new_mode: AppMode, now_s: f64) {
@@ -350,7 +338,6 @@ impl PianoTrainerApp {
             return;
         }
 
-        // Demo Auto-Play path: sync highway & keyboard to the live piano synthesizer clock.
         if let Some(demo) = &self.demo_session {
             let demo_ms = demo.song_time_ms();
             let demo_done = demo.is_finished();
@@ -370,7 +357,6 @@ impl PianoTrainerApp {
             return;
         }
 
-        // Interactive Wait-for-Note Game Mode path.
         if !self.game_running {
             return;
         }
@@ -397,40 +383,22 @@ impl PianoTrainerApp {
         }
     }
 
-    fn poll_background_tasks(&mut self, ctx: &egui::Context, now_s: f64) {
-        if let Some(rx) = self.load_rx.take() {
-            match rx.try_recv() {
-                Ok(LoadEvent::Loaded(audio)) => {
-                    self.duration_secs = Some(audio.duration_secs);
-                    self.transcription_progress = 0.0;
-                    self.state = AppState::Transcribing;
-                    let wake_ctx = ctx.clone();
-                    let wake: Arc<dyn Fn() + Send + Sync> =
-                        Arc::new(move || wake_ctx.request_repaint());
-                    self.transcription_rx =
-                        Some(basic_pitch::spawn_transcription(audio, Some(wake)));
-                }
-                Ok(LoadEvent::Failed(err)) => {
-                    self.state = AppState::Error(err);
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    self.load_rx = Some(rx);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.state = AppState::Error("Audio loader thread exited unexpectedly".into());
-                }
-            }
-        }
-
+    fn poll_background_tasks(&mut self, now_s: f64) {
         if let Some(rx) = self.transcription_rx.take() {
             let mut keep_rx = true;
             while let Ok(ev) = rx.try_recv() {
                 match ev {
-                    TranscriptionEvent::Progress(p) => {
-                        self.transcription_progress = p;
+                    TranscriptionEvent::LoadedDuration(dur) => {
+                        self.duration_secs = Some(dur);
+                        self.state = AppState::Transcribing;
+                    }
+                    TranscriptionEvent::Progress { fraction, stage } => {
+                        self.transcription_progress = fraction;
+                        self.analysis_stage = stage;
                     }
                     TranscriptionEvent::Finished(notes) => {
                         self.transcription_progress = 1.0;
+                        self.analysis_stage.clear();
                         self.raw_notes = notes;
                         self.rebuild_engines(now_s);
 
@@ -445,6 +413,7 @@ impl PianoTrainerApp {
                         break;
                     }
                     TranscriptionEvent::Failed(err) => {
+                        self.analysis_stage.clear();
                         self.state = AppState::Error(err);
                         keep_rx = false;
                         break;
@@ -575,14 +544,14 @@ impl eframe::App for PianoTrainerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now_s = ctx.input(|i| i.time);
         self.tick_game_and_demo(now_s);
-        self.poll_background_tasks(ctx, now_s);
+        self.poll_background_tasks(now_s);
 
         self.piano_anim.prune(now_s);
         let is_demo = self.demo_session.is_some();
         let game_animating = self.mode == AppMode::Game && (self.game_running || is_demo);
         if game_animating || self.piano_anim.has_active_animations(now_s) {
             ctx.request_repaint();
-        } else if matches!(self.state, AppState::Practicing) {
+        } else if matches!(self.state, AppState::Practicing | AppState::Transcribing) {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
@@ -604,10 +573,12 @@ impl eframe::App for PianoTrainerApp {
                     ui,
                     &self.state,
                     self.mode,
+                    self.isolate_piano,
                     is_demo,
                     is_waiting,
                     self.file_name.as_deref(),
                     self.duration_secs,
+                    &self.analysis_stage,
                     self.transcription_progress,
                     self.raw_notes.len(),
                 );
@@ -615,6 +586,7 @@ impl eframe::App for PianoTrainerApp {
                 match action {
                     TopBarAction::LoadFile => self.open_audio_file(ctx),
                     TopBarAction::SelectMode(m) => self.switch_mode(m, now_s),
+                    TopBarAction::TogglePianoIsolation(iso) => self.isolate_piano = iso,
                     TopBarAction::None => {}
                 }
             });
@@ -743,6 +715,7 @@ impl eframe::App for PianoTrainerApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::loader;
     use crate::pitch::detector::RealtimePitchDetector;
     use std::f32::consts::TAU;
     use std::fs::File;

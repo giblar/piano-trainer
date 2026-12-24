@@ -1,2 +1,342 @@
-//! Audio-to-note transcription wrapper around basic-pitch-rs.
-//! Implemented in Phase 3.
+//! Audio-to-note transcription powered by `basic-pitch-rs` (pure Rust port of Spotify Basic Pitch).
+
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+
+use anyhow::{Context, Result};
+use basic_pitch::constants::AUDIO_SAMPLE_RATE;
+use basic_pitch::model::{Backend, TractBackend};
+use basic_pitch::window::window_count;
+use basic_pitch::{BasicPitch, Posteriorgrams};
+
+use crate::types::{AudioData, NoteEvent, PIANO_MAX_MIDI, PIANO_MIN_MIDI};
+
+/// Sample rate expected by Basic Pitch (22,050 Hz).
+pub const TARGET_SAMPLE_RATE: u32 = AUDIO_SAMPLE_RATE;
+
+/// Progress and completion events emitted by a background transcription thread.
+#[derive(Debug, Clone)]
+pub enum TranscriptionEvent {
+    /// Progress fraction in `0.0..=1.0`.
+    Progress(f32),
+    /// Transcription completed with piano-range notes sorted by `start_time_ms`.
+    Finished(Vec<NoteEvent>),
+    /// Transcription failed with an error message.
+    Failed(String),
+}
+
+/// Resample mono audio from `from_rate` to `to_rate` using a Hann-windowed sinc filter.
+///
+/// Preserves absolute signal gain (Basic Pitch depends on absolute amplitude).
+pub fn resample_mono(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
+    if samples.is_empty() || from_rate == 0 || to_rate == 0 {
+        return Vec::new();
+    }
+    if from_rate == to_rate {
+        return samples
+            .iter()
+            .map(|&s| if s.is_finite() { s } else { 0.0 })
+            .collect();
+    }
+
+    let ratio = to_rate as f64 / from_rate as f64;
+    let out_len = ((samples.len() as f64) * ratio).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len);
+
+    // Cutoff frequency for anti-aliasing when downsampling.
+    let cutoff = ratio.min(1.0);
+    // Half-width of the windowed sinc kernel in input samples.
+    let half_taps: i64 = if ratio < 1.0 {
+        (8.0 / cutoff).ceil() as i64
+    } else {
+        8
+    };
+    let half_taps_f = half_taps as f64;
+    let pi = std::f64::consts::PI;
+
+    for i in 0..out_len {
+        let src_pos = (i as f64) / ratio;
+        let center = src_pos.floor() as i64;
+        let start = (center - half_taps).max(0);
+        let end = (center + half_taps).min(samples.len() as i64 - 1);
+
+        let mut acc = 0.0_f64;
+        let mut weight_sum = 0.0_f64;
+
+        for idx in start..=end {
+            let x = src_pos - idx as f64;
+            if x.abs() >= half_taps_f {
+                continue;
+            }
+            let sinc = if x.abs() < 1e-9 {
+                1.0
+            } else {
+                let px = pi * cutoff * x;
+                px.sin() / px
+            };
+            // Hann window over [-half_taps, +half_taps]
+            let window = 0.5 * (1.0 + (pi * x / half_taps_f).cos());
+            let w = sinc * window * cutoff;
+            let sample = samples[idx as usize];
+            if sample.is_finite() {
+                acc += sample as f64 * w;
+            }
+            weight_sum += w;
+        }
+
+        let value = if weight_sum.abs() > 1e-9 {
+            (acc / weight_sum) as f32
+        } else {
+            0.0
+        };
+        out.push(value);
+    }
+
+    out
+}
+
+/// Filter notes to the 88-key piano range (MIDI 21..=108), sanitize values,
+/// and sort by `start_time_ms` ascending (tie-breaking by `pitch` ascending).
+pub fn filter_and_sort_notes(notes: Vec<NoteEvent>) -> Vec<NoteEvent> {
+    let mut filtered: Vec<NoteEvent> = notes
+        .into_iter()
+        .filter(|n| (PIANO_MIN_MIDI..=PIANO_MAX_MIDI).contains(&n.pitch))
+        .map(|mut n| {
+            if n.end_time_ms < n.start_time_ms {
+                n.end_time_ms = n.start_time_ms;
+            }
+            n.velocity = if n.velocity.is_finite() {
+                n.velocity.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            n
+        })
+        .collect();
+
+    filtered.sort_by_key(|n| (n.start_time_ms, n.pitch));
+    filtered
+}
+
+fn convert_basic_pitch_note(note: &basic_pitch::NoteEvent) -> NoteEvent {
+    let start_ms = (note.start_s.max(0.0) * 1000.0).round() as u64;
+    let end_ms = (note.end_s.max(0.0) * 1000.0).round() as u64;
+    NoteEvent {
+        pitch: note.pitch,
+        start_time_ms: start_ms,
+        end_time_ms: end_ms.max(start_ms),
+        velocity: note.amplitude.clamp(0.0, 1.0),
+    }
+}
+
+/// Wrapper around a Basic Pitch [`Backend`] that reports window-by-window progress.
+struct ProgressBackend<B: Backend> {
+    inner: B,
+    total_windows: usize,
+    completed: AtomicUsize,
+    on_progress: Arc<dyn Fn(f32) + Send + Sync>,
+}
+
+impl<B: Backend> Backend for ProgressBackend<B> {
+    fn predict_window(&self, window: &[f32]) -> basic_pitch::Result<Posteriorgrams> {
+        let result = self.inner.predict_window(window)?;
+        let done = self.completed.fetch_add(1, Ordering::Relaxed) + 1;
+        let frac = if self.total_windows == 0 {
+            1.0
+        } else {
+            (done as f32 / self.total_windows as f32).clamp(0.0, 1.0)
+        };
+        // Reserve 0.05..0.95 for model window inference.
+        (self.on_progress)(0.05 + frac * 0.90);
+        Ok(result)
+    }
+}
+
+/// Synchronously transcribe `audio` into piano-range [`NoteEvent`]s sorted by start time,
+/// invoking `on_progress` with values in `0.0..=1.0`.
+pub fn transcribe_audio_with_progress<F>(audio: &AudioData, on_progress: F) -> Result<Vec<NoteEvent>>
+where
+    F: Fn(f32) + Send + Sync + 'static,
+{
+    let progress: Arc<dyn Fn(f32) + Send + Sync> = Arc::new(on_progress);
+    progress(0.0);
+
+    let resampled = resample_mono(&audio.samples, audio.sample_rate, TARGET_SAMPLE_RATE);
+    progress(0.05);
+
+    if resampled.is_empty() {
+        progress(1.0);
+        return Ok(Vec::new());
+    }
+
+    let total_windows = window_count(resampled.len());
+    let tract = TractBackend::new().context("failed to load bundled Basic Pitch ONNX model")?;
+    let backend = ProgressBackend {
+        inner: tract,
+        total_windows,
+        completed: AtomicUsize::new(0),
+        on_progress: Arc::clone(&progress),
+    };
+
+    let threads = thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+    let transcriber = BasicPitch::with_backend(backend).with_threads(threads);
+
+    let transcription = transcriber
+        .transcribe(&resampled)
+        .context("Basic Pitch inference failed")?;
+
+    let raw_notes: Vec<NoteEvent> = transcription
+        .notes
+        .iter()
+        .map(convert_basic_pitch_note)
+        .collect();
+
+    let notes = filter_and_sort_notes(raw_notes);
+    progress(1.0);
+    Ok(notes)
+}
+
+/// Spawn transcription on a background thread so the GUI stays responsive.
+///
+/// Optionally calls `wake_ui` whenever a progress or completion event is emitted.
+pub fn spawn_transcription(
+    audio: AudioData,
+    wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> mpsc::Receiver<TranscriptionEvent> {
+    let (tx, rx) = mpsc::channel();
+
+    thread::Builder::new()
+        .name("basic-pitch-transcriber".to_string())
+        .spawn(move || {
+            let tx_progress = tx.clone();
+            let wake_progress = wake_ui.clone();
+            let result = transcribe_audio_with_progress(&audio, move |p| {
+                let _ = tx_progress.send(TranscriptionEvent::Progress(p));
+                if let Some(wake) = &wake_progress {
+                    wake();
+                }
+            });
+
+            let event = match result {
+                Ok(notes) => TranscriptionEvent::Finished(notes),
+                Err(err) => TranscriptionEvent::Failed(err.to_string()),
+            };
+            let _ = tx.send(event);
+            if let Some(wake) = &wake_ui {
+                wake();
+            }
+        })
+        .expect("failed to spawn transcription thread");
+
+    rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::TAU;
+    use std::sync::Mutex;
+
+    #[test]
+    fn resample_identity_and_downsampling() {
+        let sr = 44_100u32;
+        let input: Vec<f32> = (0..sr as usize)
+            .map(|i| 0.5 * (TAU * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+
+        let same = resample_mono(&input, sr, sr);
+        assert_eq!(same.len(), input.len());
+
+        let down = resample_mono(&input, sr, TARGET_SAMPLE_RATE);
+        assert_eq!(down.len(), TARGET_SAMPLE_RATE as usize);
+        let peak = down.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+        assert!((peak - 0.5).abs() < 0.05, "gain should be preserved, peak={peak}");
+    }
+
+    #[test]
+    fn filter_and_sort_enforces_piano_range_and_ascending_time() {
+        let notes = vec![
+            NoteEvent { pitch: 109, start_time_ms: 100, end_time_ms: 200, velocity: 0.8 },
+            NoteEvent { pitch: 64, start_time_ms: 500, end_time_ms: 700, velocity: 0.7 },
+            NoteEvent { pitch: 20, start_time_ms: 50, end_time_ms: 150, velocity: 0.6 },
+            NoteEvent { pitch: 60, start_time_ms: 500, end_time_ms: 400, velocity: 1.5 },
+            NoteEvent { pitch: 21, start_time_ms: 100, end_time_ms: 300, velocity: -0.2 },
+            NoteEvent { pitch: 108, start_time_ms: 900, end_time_ms: 1100, velocity: 0.5 },
+        ];
+
+        let result = filter_and_sort_notes(notes);
+        assert_eq!(result.len(), 4);
+        assert_eq!(result[0].pitch, 21);
+        assert_eq!(result[0].velocity, 0.0);
+        assert_eq!(result[1].pitch, 60);
+        assert_eq!(result[1].end_time_ms, 500);
+        assert_eq!(result[1].velocity, 1.0);
+        assert_eq!(result[2].pitch, 64);
+        assert_eq!(result[3].pitch, 108);
+    }
+
+    #[test]
+    fn transcribe_a4_sine_wave_detects_midi_69() {
+        let sr = 44_100u32;
+        let duration_secs = 1.5_f32;
+        let n = (sr as f32 * duration_secs) as usize;
+        let samples: Vec<f32> = (0..n)
+            .map(|i| 0.5 * (TAU * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let audio = AudioData {
+            samples,
+            sample_rate: sr,
+            duration_secs,
+        };
+
+        let progress_log = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let log_clone = Arc::clone(&progress_log);
+
+        let notes = transcribe_audio_with_progress(&audio, move |p| {
+            log_clone.lock().unwrap().push(p);
+        })
+        .expect("transcription should succeed");
+
+        assert!(
+            notes.iter().any(|n| n.pitch == 69),
+            "expected A4 (MIDI 69) in transcribed notes: {notes:?}"
+        );
+        let log = progress_log.lock().unwrap();
+        assert!(log.len() >= 3);
+        assert_eq!(*log.last().unwrap(), 1.0);
+    }
+
+    #[test]
+    fn spawn_transcription_emits_progress_and_finished() {
+        let sr = TARGET_SAMPLE_RATE;
+        let samples: Vec<f32> = (0..sr as usize)
+            .map(|i| 0.5 * (TAU * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let audio = AudioData {
+            samples,
+            sample_rate: sr,
+            duration_secs: 1.0,
+        };
+
+        let rx = spawn_transcription(audio, None);
+        let mut saw_progress = false;
+        let mut finished_notes = None;
+
+        for ev in rx {
+            match ev {
+                TranscriptionEvent::Progress(_) => saw_progress = true,
+                TranscriptionEvent::Finished(notes) => {
+                    finished_notes = Some(notes);
+                    break;
+                }
+                TranscriptionEvent::Failed(err) => panic!("unexpected error: {err}"),
+            }
+        }
+
+        assert!(saw_progress);
+        let notes = finished_notes.expect("should finish");
+        assert!(notes.iter().any(|n| n.pitch == 69));
+    }
+}

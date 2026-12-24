@@ -14,10 +14,10 @@
 - [x] Unit tests for loader
 
 ## Phase 3: Transcription
-- [ ] basic-pitch-rs (or CLI wrapper) integrated
-- [ ] Transcription runs on background thread
-- [ ] Output converted to Vec<NoteEvent>
-- [ ] Notes filtered to piano range and sorted
+- [x] basic-pitch-rs (or CLI wrapper) integrated
+- [x] Transcription runs on background thread
+- [x] Output converted to Vec<NoteEvent>
+- [x] Notes filtered to piano range and sorted
 
 ## Phase 4: Piano UI
 - [ ] 88-key keyboard rendered with correct layout

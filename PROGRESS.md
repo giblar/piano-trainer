@@ -7,11 +7,11 @@
 - [x] Progress tracking files created
 
 ## Phase 2: Audio Loading
-- [ ] WAV loader implemented
-- [ ] MP3 loader implemented
-- [ ] FLAC loader implemented
-- [ ] Stereo-to-mono downmix
-- [ ] Unit tests for loader
+- [x] WAV loader implemented
+- [x] MP3 loader implemented
+- [x] FLAC loader implemented
+- [x] Stereo-to-mono downmix
+- [x] Unit tests for loader
 
 ## Phase 3: Transcription
 - [ ] basic-pitch-rs (or CLI wrapper) integrated

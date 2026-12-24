@@ -1,17 +1,17 @@
 # TODO
 
-## Completed: Phase 5 — Microphone + Pitch Detection
-- [x] Implement real-time monophonic pitch detector (`McLeodDetector`) in `src/pitch/detector.rs`
-- [x] Emit `DetectedNote { pitch, timestamp_ms, confidence }` with 0.7 confidence threshold and piano-range filtering (21–108)
-- [x] Implement low-latency microphone capture in `src/audio/mic.rs` (pure-Rust native PulseAudio/PipeWire-Pulse client on Linux + `cpal` on non-Linux / `--features cpal-alsa`) with dedicated pitch-detection worker thread
-- [x] Gracefully handle missing/unavailable microphone without crashing
-- [x] Add unit tests for pitch detection and microphone session lifecycle
+## Completed: Phase 6 — Comparison Engine
+- [x] Implement `NoteComparator` in `src/engine/comparator.rs`
+- [x] Group simultaneous transcribed notes (within 50ms) into single-note or chord `PracticeStep`s
+- [x] Implement pitch matching (exact MIDI default, configurable ±1 semitone) and ±150ms timing window check
+- [x] Track per-note status (`Pending`, `Hit`, `Missed`, `WrongPitch`) and running score
+- [x] Implement wait-for-user progression with post-hit ringing cooldown, wrong-pitch debounce, `skip()`, and `reset()`
+- [x] Add comprehensive unit tests for single notes, chords, tolerance window, cooldown, skip, and reset
 
-## Current Sprint: Phase 6 — Comparison Engine
-- [ ] Implement `NoteComparator` in `src/engine/comparator.rs`
-- [ ] Group simultaneous transcribed notes (within onset window) into practice steps (single notes & chords)
-- [ ] Implement pitch matching (exact MIDI default, configurable `±1` semitone) and timing tolerance window (`±150ms`)
-- [ ] Track per-note status (`Pending`, `Hit`, `Missed`, `WrongPitch`) and running score (`hits / total`)
-- [ ] Implement wait-for-user progression: highlight all chord keys, require highest note to hit & advance, plus `skip()` and `reset()`
-- [ ] Debounce repeated identical wrong-pitch detections so continuous mic frames don't spam wrong feedback
-- [ ] Write thorough unit tests for single notes, chords, tolerance window, skip, restart, and pitch tolerance
+## Current Sprint: Phase 7 — Integration
+- [ ] Wire `NoteComparator`, `MicSession`, and real-time visual feedback (green/red 300ms key flashes, last detected note, score, chord target highlights) into `src/app.rs`
+- [ ] Deactivate microphone cleanly when practice stops, completes, or a new audio file is loaded
+- [ ] Show clear non-crashing error state if microphone is unavailable
+- [ ] Add end-to-end integration test (synthesize multi-note song WAV/FLAC -> `load_audio` -> `transcribe_audio_with_progress` -> `NoteComparator` + `RealtimePitchDetector` simulated playing)
+- [ ] Test with a generated real-length piano melody audio file (WAV/MP3/FLAC) and measure transcription speed in release mode
+- [ ] Clean up any compiler warnings and update `KNOWN_ISSUES.md`, `PROGRESS.md`, `TODO.md`

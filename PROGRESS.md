@@ -30,9 +30,9 @@
 - [x] DetectedNote events emitted with confidence threshold
 
 ## Phase 6: Comparison Engine
-- [ ] Note matching logic with tolerance window
-- [ ] Score tracking
-- [ ] Wait-for-user advance logic
+- [x] Note matching logic with tolerance window
+- [x] Score tracking
+- [x] Wait-for-user advance logic
 
 ## Phase 7: Integration
 - [ ] End-to-end flow works: load -> transcribe -> practice

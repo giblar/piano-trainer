@@ -14,7 +14,9 @@ use basic_pitch::window::window_count;
 use basic_pitch::{BasicPitch, NoteParams, Posteriorgrams};
 
 use crate::audio::loader;
+use crate::audio::synth;
 use crate::transcription::isolate;
+use crate::transcription::piano_onnx::{self, PedalEvent, PianoOnnxConfig};
 use crate::transcription::refine::{
     piano_note_params, refine_piano_notes, soft_piano_note_params,
 };
@@ -30,8 +32,11 @@ pub enum TranscriptionEvent {
     LoadedDuration(f32),
     /// Progress fraction in `0.0..=1.0` with human-readable stage label.
     Progress { fraction: f32, stage: String },
-    /// Transcription completed with refined piano-range notes sorted by `start_time_ms`.
-    Finished(Vec<NoteEvent>),
+    /// Transcription completed with piano-range notes (sorted by `start_time_ms`) and sustain pedals.
+    Finished {
+        notes: Vec<NoteEvent>,
+        pedals: Vec<PedalEvent>,
+    },
     /// Transcription failed with an error message.
     Failed(String),
 }
@@ -260,20 +265,20 @@ pub fn spawn_full_analysis(
 
             emit(TranscriptionEvent::LoadedDuration(decoded.duration_secs));
 
-            // Stage 1: Piano isolation (0.05..0.60 when enabled).
-            let (analysis_audio, bp_start, bp_span) = if isolate_piano {
+            // Stage 1: Piano isolation (0.05..0.52 when enabled).
+            let (analysis_audio, tx_start, tx_span) = if isolate_piano {
                 let tx_iso = tx.clone();
                 let wake_iso = wake_ui.clone();
                 match isolate::isolate_piano_stem(&path, move |stage, p| {
                     let _ = tx_iso.send(TranscriptionEvent::Progress {
-                        fraction: 0.05 + p.clamp(0.0, 1.0) * 0.55,
+                        fraction: 0.05 + p.clamp(0.0, 1.0) * 0.47,
                         stage: stage.to_string(),
                     });
                     if let Some(wake) = &wake_iso {
                         wake();
                     }
                 }) {
-                    Ok(isolated) => (isolated, 0.60_f32, 0.36_f32),
+                    Ok(isolated) => (isolated, 0.52_f32, 0.46_f32),
                     Err(err) => {
                         eprintln!(
                             "AI piano isolation unavailable ({err}); falling back to offline DSP band filter"
@@ -282,7 +287,7 @@ pub fn spawn_full_analysis(
                             fraction: 0.12,
                             stage: "Offline mode: filtering piano band (DSP)...".to_string(),
                         });
-                        (isolate::condition_piano_band(&decoded), 0.15_f32, 0.80_f32)
+                        (isolate::condition_piano_band(&decoded), 0.15_f32, 0.82_f32)
                     }
                 }
             } else {
@@ -290,20 +295,70 @@ pub fn spawn_full_analysis(
                     fraction: 0.08,
                     stage: "Conditioning piano frequency band...".to_string(),
                 });
-                (isolate::condition_piano_band(&decoded), 0.10_f32, 0.85_f32)
+                (isolate::condition_piano_band(&decoded), 0.10_f32, 0.87_f32)
             };
 
-            // Stage 2: Piano-tuned Basic Pitch + refinement.
+            // Warm up / cache the sampled Yamaha Grand Piano SoundFont in the background
+            // on first run if not yet cached, without blocking transcription.
+            if !synth::cached_grand_piano_sf2_path().is_file() {
+                let _ = thread::Builder::new()
+                    .name("soundfont-cache".to_string())
+                    .spawn(|| {
+                        if let Err(err) = synth::ensure_grand_piano_soundfont() {
+                            eprintln!("Background Yamaha Grand Piano SF2 cache skipped: {err}");
+                        }
+                    });
+            }
+
+            // Stage 2: Dedicated High-Res Piano AI (ByteDance CRNN note+pedal ONNX),
+            // falling back cleanly to tuned Basic Pitch + waveform verification if offline/unavailable.
+            let tx_hi = tx.clone();
+            let wake_hi = wake_ui.clone();
+            let hi_res = piano_onnx::transcribe_piano_onnx(
+                &analysis_audio,
+                PianoOnnxConfig::default(),
+                move |stage, p| {
+                    let _ = tx_hi.send(TranscriptionEvent::Progress {
+                        fraction: (tx_start + p.clamp(0.0, 1.0) * tx_span).min(0.99),
+                        stage: stage.to_string(),
+                    });
+                    if let Some(wake) = &wake_hi {
+                        wake();
+                    }
+                },
+            );
+
+            match hi_res {
+                Ok(res) if !res.notes.is_empty() => {
+                    emit(TranscriptionEvent::Finished {
+                        notes: res.notes,
+                        pedals: res.pedals,
+                    });
+                    return;
+                }
+                Ok(_) => {
+                    eprintln!(
+                        "High-Res Piano AI returned 0 notes; trying Basic Pitch fallback..."
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "High-Res Piano AI unavailable ({err}); falling back to Basic Pitch..."
+                    );
+                }
+            }
+
+            // Fallback: Piano-tuned Basic Pitch + waveform verification.
             let tx_bp = tx.clone();
             let wake_bp = wake_ui.clone();
             let result = transcribe_audio_with_progress(&analysis_audio, move |p| {
                 let stage = if p >= 0.98 {
                     "Refining piano notes (de-ghosting & stability filter)...".to_string()
                 } else {
-                    "Transcribing piano notes...".to_string()
+                    "Transcribing piano notes (Basic Pitch fallback)...".to_string()
                 };
                 let _ = tx_bp.send(TranscriptionEvent::Progress {
-                    fraction: (bp_start + p.clamp(0.0, 1.0) * bp_span).min(0.99),
+                    fraction: (tx_start + p.clamp(0.0, 1.0) * tx_span).min(0.99),
                     stage,
                 });
                 if let Some(wake) = &wake_bp {
@@ -312,7 +367,10 @@ pub fn spawn_full_analysis(
             });
 
             match result {
-                Ok(notes) => emit(TranscriptionEvent::Finished(notes)),
+                Ok(notes) => emit(TranscriptionEvent::Finished {
+                    notes,
+                    pedals: Vec::new(),
+                }),
                 Err(err) => emit(TranscriptionEvent::Failed(err.to_string())),
             }
         })
@@ -345,7 +403,10 @@ pub fn spawn_transcription(
             });
 
             let event = match result {
-                Ok(notes) => TranscriptionEvent::Finished(notes),
+                Ok(notes) => TranscriptionEvent::Finished {
+                    notes,
+                    pedals: Vec::new(),
+                },
                 Err(err) => TranscriptionEvent::Failed(err.to_string()),
             };
             let _ = tx.send(event);
@@ -452,7 +513,7 @@ mod tests {
         for ev in rx {
             match ev {
                 TranscriptionEvent::Progress { .. } => saw_progress = true,
-                TranscriptionEvent::Finished(notes) => {
+                TranscriptionEvent::Finished { notes, .. } => {
                     finished_notes = Some(notes);
                     break;
                 }

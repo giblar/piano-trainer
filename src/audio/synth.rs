@@ -1,20 +1,215 @@
-//! Pure-Rust polyphonic piano synthesizer and audio playback stream for Demo / Auto-Play mode.
+//! Real sampled acoustic grand piano playback engine for Demo / Auto-Play mode.
 //!
-//! Plays back transcribed [`NoteEvent`]s so the user can hear how the audio was analyzed
-//! while watching the falling notes and virtual keyboard animate in sync.
+//! Uses `rustysynth` (pure-Rust SoundFont 2 synthesizer) loaded with a real sampled
+//! acoustic grand piano SoundFont (FreePats Yamaha Disklavier Pro `YDP-GrandPiano.sf2`,
+//! or an installed OS SoundFont such as FluidR3/TimGM6mb), with stereo output,
+//! sustain pedal (MIDI CC 64), and concert reverb. Falls back gracefully to a built-in
+//! pure-Rust harmonic synthesizer if no `.sf2` is available offline.
 
 use std::f32::consts::TAU;
+use std::fs::{self, File};
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use directories::ProjectDirs;
+use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 
+use crate::transcription::piano_onnx::PedalEvent;
 use crate::types::NoteEvent;
 
-/// Extra silence tail after the final note ends so release envelopes finish cleanly.
-const RELEASE_TAIL_MS: i64 = 650;
+/// Extra silence tail after the final note ends so piano strings & reverb finish ringing cleanly.
+const RELEASE_TAIL_MS: i64 = 1200;
 /// Short lead-in before the first note sounds so opening blocks scroll visibly into the hit line.
 pub const DEMO_LEAD_IN_MS: i64 = 1400;
+
+/// FreePats Yamaha Disklavier Pro Acoustic Grand Piano SF2 archive (CC-BY 3.0, ~36 MB compressed).
+pub const YDP_GRAND_PIANO_URL: &str =
+    "https://freepats.zenvoid.org/Piano/YDP-GrandPiano/YDP-GrandPiano-SF2-20160804.tar.bz2";
+const YDP_SF2_FILENAME: &str = "YDP-GrandPiano.sf2";
+const MIN_VALID_SF2_BYTES: u64 = 1024 * 1024;
+
+/// Cached loaded SoundFont so starting Demo Auto-Play is instant after first load.
+static LOADED_SOUNDFONT: OnceLock<Mutex<Option<(String, Arc<SoundFont>)>>> = OnceLock::new();
+
+/// Return the cache directory for piano SoundFonts (e.g. `~/.cache/piano-trainer/soundfonts`).
+pub fn soundfont_cache_dir() -> PathBuf {
+    if let Some(dirs) = ProjectDirs::from("com", "piano-trainer", "piano-trainer") {
+        dirs.cache_dir().join("soundfonts")
+    } else {
+        std::env::temp_dir()
+            .join("piano-trainer")
+            .join("soundfonts")
+    }
+}
+
+/// Expected local cache path for the Yamaha Disklavier Pro Acoustic Grand Piano SF2.
+pub fn cached_grand_piano_sf2_path() -> PathBuf {
+    soundfont_cache_dir().join(YDP_SF2_FILENAME)
+}
+
+/// Ordered candidate SoundFont paths (preferring dedicated sampled concert grand pianos).
+fn candidate_soundfont_paths() -> Vec<(String, PathBuf)> {
+    let mut candidates = vec![(
+        "Yamaha Grand Piano (SF2)".to_string(),
+        cached_grand_piano_sf2_path(),
+    )];
+
+    // Allow user override via environment variable.
+    if let Ok(custom) = std::env::var("PIANO_TRAINER_SF2") {
+        let p = PathBuf::from(custom);
+        let label = p
+            .file_stem()
+            .map(|s| format!("{} (SF2)", s.to_string_lossy()))
+            .unwrap_or_else(|| "Custom Piano (SF2)".to_string());
+        candidates.insert(0, (label, p));
+    }
+
+    let system_paths = [
+        (
+            "FluidR3 Grand Piano (SF2)",
+            "/usr/share/sounds/sf2/FluidR3_GM.sf2",
+        ),
+        (
+            "FluidR3 Grand Piano (SF2)",
+            "/usr/share/soundfonts/FluidR3_GM.sf2",
+        ),
+        (
+            "GeneralUser Grand Piano (SF2)",
+            "/usr/share/sounds/sf2/GeneralUser_GS.sf2",
+        ),
+        (
+            "System Grand Piano (SF2)",
+            "/usr/share/sounds/sf2/default-GM.sf2",
+        ),
+        (
+            "System Grand Piano (SF2)",
+            "/usr/share/soundfonts/default.sf2",
+        ),
+        (
+            "TimGM Grand Piano (SF2)",
+            "/usr/share/sounds/sf2/TimGM6mb.sf2",
+        ),
+    ];
+    for (label, path) in system_paths {
+        candidates.push((label.to_string(), PathBuf::from(path)));
+    }
+
+    candidates
+}
+
+/// Download & extract the FreePats Yamaha Disklavier Pro Grand Piano SF2 into the cache if missing.
+pub fn ensure_grand_piano_soundfont() -> Result<PathBuf> {
+    let dest = cached_grand_piano_sf2_path();
+    if fs::metadata(&dest)
+        .map(|m| m.is_file() && m.len() >= MIN_VALID_SF2_BYTES)
+        .unwrap_or(false)
+    {
+        return Ok(dest);
+    }
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).context("failed to create soundfont cache directory")?;
+    }
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .context("failed to build HTTP client for SoundFont download")?;
+    let resp = client
+        .get(YDP_GRAND_PIANO_URL)
+        .send()
+        .context("failed to download Yamaha Grand Piano SoundFont")?
+        .error_for_status()
+        .context("HTTP error downloading Yamaha Grand Piano SoundFont")?;
+
+    let bz_reader = bzip2_rs::DecoderReader::new(resp);
+    let mut archive = tar::Archive::new(bz_reader);
+
+    let part_path = dest.with_extension("sf2.part");
+    let mut extracted = false;
+
+    for entry in archive
+        .entries()
+        .context("failed to read Yamaha Grand Piano tar archive")?
+    {
+        let mut entry = entry.context("corrupt tar entry in SoundFont archive")?;
+        let is_sf2 = entry
+            .path()
+            .ok()
+            .and_then(|p| p.extension().map(|e| e.eq_ignore_ascii_case("sf2")))
+            .unwrap_or(false);
+        if is_sf2 {
+            let mut out =
+                File::create(&part_path).context("failed to create temporary SoundFont file")?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = entry
+                    .read(&mut buf)
+                    .context("error decompressing Yamaha Grand Piano SF2")?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n])
+                    .context("error writing Yamaha Grand Piano SF2")?;
+            }
+            out.flush()?;
+            extracted = true;
+            break;
+        }
+    }
+
+    if !extracted {
+        let _ = fs::remove_file(&part_path);
+        anyhow::bail!("no .sf2 file found inside Yamaha Grand Piano archive");
+    }
+
+    fs::rename(&part_path, &dest).context("failed to finalize cached SoundFont")?;
+
+    // Clear in-memory SoundFont cache so next playback picks up the Yamaha Grand Piano.
+    if let Some(cell) = LOADED_SOUNDFONT.get() {
+        if let Ok(mut guard) = cell.lock() {
+            *guard = None;
+        }
+    }
+    Ok(dest)
+}
+
+/// Load the best available piano SoundFont from disk (cached in memory after first load).
+pub fn load_best_piano_soundfont() -> Option<(String, Arc<SoundFont>)> {
+    let cell = LOADED_SOUNDFONT.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some(cached) = guard.as_ref() {
+            return Some(cached.clone());
+        }
+    }
+
+    for (label, path) in candidate_soundfont_paths() {
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(sf) = load_soundfont_from_path(&path) {
+            let entry = (label, sf);
+            if let Ok(mut guard) = cell.lock() {
+                *guard = Some(entry.clone());
+            }
+            return Some(entry);
+        }
+    }
+
+    None
+}
+
+/// Load a specific `.sf2` SoundFont file from disk.
+pub fn load_soundfont_from_path(path: &Path) -> Result<Arc<SoundFont>> {
+    let file = File::open(path).with_context(|| format!("failed to open SF2: {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let sf = SoundFont::new(&mut reader)
+        .map_err(|e| anyhow::anyhow!("invalid SoundFont '{}': {e}", path.display()))?;
+    Ok(Arc::new(sf))
+}
 
 /// Compute the initial song timestamp (ms) so the first note arrives shortly after start
 /// rather than forcing the user through a long empty intro.
@@ -32,8 +227,114 @@ pub fn midi_to_hz(midi: u8) -> f32 {
     440.0 * 2.0_f32.powf((midi as f32 - 69.0) / 12.0)
 }
 
+/// Map normalized `[0.0, 1.0]` note velocity to expressive acoustic MIDI velocity (`18..=124`).
+fn to_midi_velocity(velocity: f32) -> i32 {
+    let v = if velocity.is_finite() {
+        velocity.clamp(0.05, 1.0)
+    } else {
+        0.6
+    };
+    let shaped = v.powf(0.72);
+    (18.0 + shaped * 106.0).round().clamp(18.0, 124.0) as i32
+}
+
+/// Soft transparent limiter: linear below 0.85, gentle saturation only on extreme chord peaks.
+#[inline]
+fn soft_limit(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 0.85 {
+        x
+    } else {
+        x.signum() * (0.85 + 0.15 * ((ax - 0.85) / 0.15).tanh())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MidiScheduleKind {
+    PedalOff,
+    NoteOff { pitch: u8 },
+    PedalOn,
+    NoteOn { pitch: u8, velocity: u8 },
+}
+
+impl MidiScheduleKind {
+    fn sort_rank(self) -> u8 {
+        match self {
+            MidiScheduleKind::PedalOff => 0,
+            MidiScheduleKind::NoteOff { .. } => 1,
+            MidiScheduleKind::PedalOn => 2,
+            MidiScheduleKind::NoteOn { .. } => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScheduledMidiEvent {
+    sample_pos: i64,
+    kind: MidiScheduleKind,
+}
+
+fn build_midi_schedule(
+    notes: &[NoteEvent],
+    pedals: &[PedalEvent],
+    sample_rate: u32,
+) -> (Vec<ScheduledMidiEvent>, i64) {
+    let sr = sample_rate.max(8_000) as i64;
+    let ms_to_sample = |ms: i64| (ms * sr) / 1000;
+
+    let mut events = Vec::with_capacity(notes.len() * 2 + pedals.len() * 2);
+    let mut last_end_ms = 0_i64;
+
+    for n in notes {
+        let start_ms = n.start_time_ms as i64;
+        // Ensure a subtle acoustic damper release while avoiding overlapping re-strikes.
+        let end_ms = (n.end_time_ms as i64).max(start_ms + 80);
+        last_end_ms = last_end_ms.max(end_ms);
+
+        events.push(ScheduledMidiEvent {
+            sample_pos: ms_to_sample(start_ms),
+            kind: MidiScheduleKind::NoteOn {
+                pitch: n.pitch,
+                velocity: to_midi_velocity(n.velocity) as u8,
+            },
+        });
+        events.push(ScheduledMidiEvent {
+            sample_pos: ms_to_sample(end_ms),
+            kind: MidiScheduleKind::NoteOff { pitch: n.pitch },
+        });
+    }
+
+    for p in pedals {
+        let start_ms = p.start_time_ms as i64;
+        let end_ms = p.end_time_ms as i64;
+        if end_ms > start_ms + 30 {
+            last_end_ms = last_end_ms.max(end_ms);
+            events.push(ScheduledMidiEvent {
+                sample_pos: ms_to_sample(start_ms),
+                kind: MidiScheduleKind::PedalOn,
+            });
+            events.push(ScheduledMidiEvent {
+                sample_pos: ms_to_sample(end_ms),
+                kind: MidiScheduleKind::PedalOff,
+            });
+        }
+    }
+
+    events.sort_by(|a, b| {
+        a.sample_pos
+            .cmp(&b.sample_pos)
+            .then_with(|| a.kind.sort_rank().cmp(&b.kind.sort_rank()))
+    });
+
+    let end_sample = ms_to_sample(last_end_ms + RELEASE_TAIL_MS);
+    (events, end_sample)
+}
+
+// ============================================================================
+// Pure-Rust fallback harmonic synthesizer (only used if zero SF2 files exist)
+// ============================================================================
 #[derive(Debug, Clone)]
-struct PianoVoice {
+struct FallbackVoice {
     freq_hz: f32,
     velocity: f32,
     phase: f32,
@@ -43,11 +344,10 @@ struct PianoVoice {
     decay_rate: f32,
 }
 
-impl PianoVoice {
+impl FallbackVoice {
     fn new(note: &NoteEvent) -> Self {
         let freq_hz = midi_to_hz(note.pitch);
         let duration_ms = note.end_time_ms.saturating_sub(note.start_time_ms).max(110);
-        // Higher piano strings decay faster than bass strings (acoustic piano scaling).
         let pitch_norm = ((note.pitch as f32 - 21.0) / 87.0).clamp(0.0, 1.0);
         let decay_rate = 0.85 + pitch_norm * 2.8;
         Self {
@@ -65,12 +365,9 @@ impl PianoVoice {
         self.age_s >= self.duration_s + self.release_s
     }
 
-    /// Render one mono sample with warm acoustic-piano harmonic decay and crisp hammer attack.
     fn next_sample(&mut self, dt: f32, nyquist: f32) -> f32 {
         let t = self.age_s;
         self.age_s += dt;
-
-        // Crisp 3.5ms hammer attack + natural string decay + smooth pedal-like damper release.
         let attack = (t / 0.0035).min(1.0);
         let sustain_decay = (-self.decay_rate * t).exp();
         let release = if t > self.duration_s {
@@ -84,8 +381,6 @@ impl PianoVoice {
             self.phase = (self.phase + TAU * self.freq_hz * dt) % TAU;
             return 0.0;
         }
-
-        // Acoustic piano harmonic profile: brighter harmonics decay faster, scaled by velocity.
         let p = self.phase;
         let bright = 0.55 + 0.45 * self.velocity;
         let mut sig = p.sin();
@@ -98,29 +393,101 @@ impl PianoVoice {
         if self.freq_hz * 4.0 < nyquist {
             sig += 0.11 * bright * (4.0 * p).sin() * (-5.5 * t).exp();
         }
-        if self.freq_hz * 5.0 < nyquist {
-            sig += 0.05 * bright * (5.0 * p).sin() * (-8.5 * t).exp();
-        }
-
         self.phase = (self.phase + TAU * self.freq_hz * dt) % TAU;
         sig * env * 0.22
     }
 }
 
-/// Pure-Rust polyphonic note sequencer + piano synthesizer.
+enum SynthEngine {
+    SoundFont {
+        synth: Synthesizer,
+        schedule: Vec<ScheduledMidiEvent>,
+        next_ev_idx: usize,
+        label: String,
+    },
+    Fallback {
+        notes: Vec<NoteEvent>,
+        next_note_idx: usize,
+        voices: Vec<FallbackVoice>,
+    },
+}
+
+/// Polyphonic acoustic grand piano note sequencer + stereo synthesizer.
 pub struct SongSynth {
-    notes: Vec<NoteEvent>,
-    next_note_idx: usize,
-    voices: Vec<PianoVoice>,
+    engine: SynthEngine,
     sample_rate: u32,
     current_sample: i64,
     end_sample: i64,
 }
 
 impl SongSynth {
-    pub fn new(mut notes: Vec<NoteEvent>, sample_rate: u32, lead_in_ms: i64) -> Self {
-        notes.sort_by_key(|n| (n.start_time_ms, n.pitch));
+    /// Build a piano sequencer using the best available sampled Grand Piano SoundFont
+    /// (falling back to the built-in synth if no `.sf2` exists).
+    #[cfg(test)]
+    pub fn new(notes: Vec<NoteEvent>, sample_rate: u32, lead_in_ms: i64) -> Self {
+        Self::with_pedals(notes, Vec::new(), sample_rate, lead_in_ms)
+    }
 
+    /// Build a piano sequencer with both transcribed notes and detected sustain pedal events.
+    pub fn with_pedals(
+        notes: Vec<NoteEvent>,
+        pedals: Vec<PedalEvent>,
+        sample_rate: u32,
+        lead_in_ms: i64,
+    ) -> Self {
+        if let Some((label, sf)) = load_best_piano_soundfont() {
+            if let Ok(synth) = Self::with_soundfont(notes.clone(), pedals.clone(), sf, label, sample_rate, lead_in_ms) {
+                return synth;
+            }
+        }
+        Self::new_fallback(notes, sample_rate, lead_in_ms)
+    }
+
+    /// Build a piano sequencer explicitly backed by the given `SoundFont`.
+    pub fn with_soundfont(
+        mut notes: Vec<NoteEvent>,
+        pedals: Vec<PedalEvent>,
+        sound_font: Arc<SoundFont>,
+        label: String,
+        sample_rate: u32,
+        lead_in_ms: i64,
+    ) -> Result<Self> {
+        notes.sort_by_key(|n| (n.start_time_ms, n.pitch));
+        let sr = sample_rate.clamp(16_000, 192_000);
+        let start_ms = initial_song_time_ms(&notes, lead_in_ms);
+        let current_sample = (start_ms * sr as i64) / 1000;
+        let (schedule, end_sample) = build_midi_schedule(&notes, &pedals, sr);
+
+        let mut settings = SynthesizerSettings::new(sr as i32);
+        settings.enable_reverb_and_chorus = true;
+        settings.maximum_polyphony = 128;
+
+        let mut synth = Synthesizer::new(&sound_font, &settings)
+            .map_err(|e| anyhow::anyhow!("failed to initialize SoundFont synthesizer: {e}"))?;
+        // Select Bank 0, Program 0 (Acoustic Grand Piano).
+        synth.process_midi_message(0, 0xB0, 0, 0);
+        synth.process_midi_message(0, 0xC0, 0, 0);
+        // Subtle concert-hall reverb (CC 91) and natural loudness headroom.
+        synth.process_midi_message(0, 0xB0, 91, 34);
+        synth.process_midi_message(0, 0xB0, 7, 118);
+        synth.set_master_volume(1.15);
+
+        Ok(Self {
+            engine: SynthEngine::SoundFont {
+                synth,
+                schedule,
+                next_ev_idx: 0,
+                label,
+            },
+            sample_rate: sr,
+            current_sample,
+            end_sample,
+        })
+    }
+
+    /// Build a pure-Rust fallback sequencer (used when no `.sf2` is installed).
+    pub fn new_fallback(mut notes: Vec<NoteEvent>, sample_rate: u32, lead_in_ms: i64) -> Self {
+        notes.sort_by_key(|n| (n.start_time_ms, n.pitch));
         let start_ms = initial_song_time_ms(&notes, lead_in_ms);
         let last_end_ms = notes
             .iter()
@@ -129,17 +496,27 @@ impl SongSynth {
             .unwrap_or(0)
             + RELEASE_TAIL_MS;
 
-        let sr = sample_rate.max(8_000) as i64;
-        let current_sample = (start_ms * sr) / 1000;
-        let end_sample = (last_end_ms * sr) / 1000;
+        let sr = sample_rate.max(8_000);
+        let current_sample = (start_ms * sr as i64) / 1000;
+        let end_sample = (last_end_ms * sr as i64) / 1000;
 
         Self {
-            notes,
-            next_note_idx: 0,
-            voices: Vec::new(),
-            sample_rate: sample_rate.max(8_000),
+            engine: SynthEngine::Fallback {
+                notes,
+                next_note_idx: 0,
+                voices: Vec::new(),
+            },
+            sample_rate: sr,
             current_sample,
             end_sample,
+        }
+    }
+
+    /// Human-readable name of the active piano sound engine.
+    pub fn engine_label(&self) -> &str {
+        match &self.engine {
+            SynthEngine::SoundFont { label, .. } => label,
+            SynthEngine::Fallback { .. } => "Built-in Synth (no SF2)",
         }
     }
 
@@ -148,37 +525,122 @@ impl SongSynth {
     }
 
     pub fn is_finished(&self) -> bool {
-        self.current_sample >= self.end_sample && self.voices.is_empty()
+        match &self.engine {
+            SynthEngine::SoundFont {
+                schedule,
+                next_ev_idx,
+                ..
+            } => self.current_sample >= self.end_sample && *next_ev_idx >= schedule.len(),
+            SynthEngine::Fallback { voices, .. } => {
+                self.current_sample >= self.end_sample && voices.is_empty()
+            }
+        }
     }
 
-    /// Fill `out` with mono `f32` samples in `[-1.0, 1.0]`. Returns `true` once song finishes.
-    pub fn render_samples(&mut self, out: &mut [f32]) -> bool {
-        let sr = self.sample_rate as f32;
-        let dt = 1.0 / sr;
-        let nyquist = sr * 0.48;
-
-        for sample in out.iter_mut() {
-            let now_ms = self.song_time_ms();
-
-            while self.next_note_idx < self.notes.len()
-                && (self.notes[self.next_note_idx].start_time_ms as i64) <= now_ms
-            {
-                self.voices.push(PianoVoice::new(&self.notes[self.next_note_idx]));
-                self.next_note_idx += 1;
-            }
-
-            let mut mix = 0.0_f32;
-            for voice in &mut self.voices {
-                mix += voice.next_sample(dt, nyquist);
-            }
-
-            // Soft tanh limiter prevents clipping on dense chords.
-            *sample = mix.tanh();
-            self.current_sample += 1;
+    /// Render stereo `f32` audio into `left` and `right` (equal length) in `[-1.0, 1.0]`.
+    /// Returns `true` once the song and its acoustic release tail have finished.
+    pub fn render_stereo(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
+        let total = left.len().min(right.len());
+        if total == 0 {
+            return self.is_finished();
         }
 
-        self.voices.retain(|v| !v.is_finished());
+        match &mut self.engine {
+            SynthEngine::SoundFont {
+                synth,
+                schedule,
+                next_ev_idx,
+                ..
+            } => {
+                let mut offset = 0usize;
+                while offset < total {
+                    // Dispatch all MIDI events due at or before `current_sample`.
+                    while *next_ev_idx < schedule.len()
+                        && schedule[*next_ev_idx].sample_pos <= self.current_sample
+                    {
+                        match schedule[*next_ev_idx].kind {
+                            MidiScheduleKind::NoteOn { pitch, velocity } => {
+                                synth.note_on(0, pitch as i32, velocity as i32);
+                            }
+                            MidiScheduleKind::NoteOff { pitch } => {
+                                synth.note_off(0, pitch as i32);
+                            }
+                            MidiScheduleKind::PedalOn => {
+                                synth.process_midi_message(0, 0xB0, 64, 127);
+                            }
+                            MidiScheduleKind::PedalOff => {
+                                synth.process_midi_message(0, 0xB0, 64, 0);
+                            }
+                        }
+                        *next_ev_idx += 1;
+                    }
+
+                    // Step up to the next scheduled MIDI event (clamped to <= 128 samples for responsiveness).
+                    let remaining = total - offset;
+                    let chunk = if *next_ev_idx < schedule.len() {
+                        let until_next = (schedule[*next_ev_idx].sample_pos - self.current_sample)
+                            .max(1) as usize;
+                        remaining.min(until_next).min(128)
+                    } else {
+                        remaining.min(128)
+                    };
+
+                    let l_slice = &mut left[offset..offset + chunk];
+                    let r_slice = &mut right[offset..offset + chunk];
+                    synth.render(l_slice, r_slice);
+
+                    for (l, r) in l_slice.iter_mut().zip(r_slice.iter_mut()) {
+                        *l = soft_limit(*l);
+                        *r = soft_limit(*r);
+                    }
+
+                    self.current_sample += chunk as i64;
+                    offset += chunk;
+                }
+            }
+            SynthEngine::Fallback {
+                notes,
+                next_note_idx,
+                voices,
+            } => {
+                let sr = self.sample_rate as f32;
+                let dt = 1.0 / sr;
+                let nyquist = sr * 0.48;
+
+                for i in 0..total {
+                    let now_ms = (self.current_sample * 1000) / self.sample_rate as i64;
+                    while *next_note_idx < notes.len()
+                        && (notes[*next_note_idx].start_time_ms as i64) <= now_ms
+                    {
+                        voices.push(FallbackVoice::new(&notes[*next_note_idx]));
+                        *next_note_idx += 1;
+                    }
+                    let mut mix = 0.0_f32;
+                    for v in voices.iter_mut() {
+                        mix += v.next_sample(dt, nyquist);
+                    }
+                    let sample = mix.tanh();
+                    left[i] = sample;
+                    right[i] = sample;
+                    self.current_sample += 1;
+                }
+                voices.retain(|v| !v.is_finished());
+            }
+        }
+
         self.is_finished()
+    }
+
+    /// Fill `out` with mono `f32` mixdown samples in `[-1.0, 1.0]`. Returns `true` once finished.
+    #[cfg(test)]
+    pub fn render_samples(&mut self, out: &mut [f32]) -> bool {
+        let mut left = vec![0.0_f32; out.len()];
+        let mut right = vec![0.0_f32; out.len()];
+        let done = self.render_stereo(&mut left, &mut right);
+        for (dst, (&l, &r)) in out.iter_mut().zip(left.iter().zip(right.iter())) {
+            *dst = (l + r) * 0.5;
+        }
+        done
     }
 }
 
@@ -188,12 +650,14 @@ pub struct DemoPlaybackSession {
     backend: PlaybackBackendHandle,
     song_time_ms: Arc<AtomicI64>,
     finished: Arc<AtomicBool>,
+    engine_label: String,
 }
 
 impl DemoPlaybackSession {
-    /// Start synthesizing and playing `notes` through the default audio output device.
+    /// Start playing `notes` (with optional sustain `pedals`) through the default audio output device.
     pub fn start(
         notes: Vec<NoteEvent>,
+        pedals: Vec<PedalEvent>,
         lead_in_ms: i64,
         wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self> {
@@ -201,8 +665,9 @@ impl DemoPlaybackSession {
         let song_time_ms = Arc::new(AtomicI64::new(initial_ms));
         let finished = Arc::new(AtomicBool::new(false));
 
-        let backend = start_playback_backend(
+        let (backend, engine_label) = start_playback_backend(
             notes,
+            pedals,
             lead_in_ms,
             Arc::clone(&song_time_ms),
             Arc::clone(&finished),
@@ -213,7 +678,13 @@ impl DemoPlaybackSession {
             backend,
             song_time_ms,
             finished,
+            engine_label,
         })
+    }
+
+    /// Human-readable name of the active piano sound engine (e.g. `"Yamaha Grand Piano (SF2)"`).
+    pub fn engine_label(&self) -> &str {
+        &self.engine_label
     }
 
     /// Current playback position in song milliseconds (synced to audio output clock).
@@ -228,7 +699,7 @@ impl DemoPlaybackSession {
 }
 
 // ============================================================================
-// Linux default backend: pure-Rust PulseAudio / PipeWire-Pulse playback stream
+// Linux default backend: pure-Rust PulseAudio / PipeWire-Pulse STEREO playback
 // ============================================================================
 #[cfg(all(target_os = "linux", not(feature = "cpal-alsa")))]
 struct PlaybackBackendHandle {
@@ -248,12 +719,12 @@ impl Drop for PlaybackBackendHandle {
 #[cfg(all(target_os = "linux", not(feature = "cpal-alsa")))]
 fn start_playback_backend(
     notes: Vec<NoteEvent>,
+    pedals: Vec<PedalEvent>,
     lead_in_ms: i64,
     song_time_ms: Arc<AtomicI64>,
     finished: Arc<AtomicBool>,
     wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> Result<PlaybackBackendHandle> {
-    use anyhow::Context;
+) -> Result<(PlaybackBackendHandle, String)> {
     use futures_executor::block_on;
     use pulseaudio::protocol::stream::{BufferAttr, StreamFlags};
     use pulseaudio::protocol::{
@@ -275,23 +746,26 @@ fn start_playback_backend(
         48_000
     };
 
-    // ~30ms playback target buffer so highway visual sync stays tight.
-    let target_bytes = ((sample_rate as usize / 33).max(512) * std::mem::size_of::<f32>()) as u32;
+    // Stereo Float32Le = 8 bytes per frame. ~30ms buffer keeps highway visuals tightly synced.
+    let target_bytes = ((sample_rate as usize / 33).max(512) * 2 * std::mem::size_of::<f32>()) as u32;
 
     let mut props = Props::new();
     props.set(
         Prop::ApplicationName,
         CString::new("Local Piano Trainer").unwrap(),
     );
-    props.set(Prop::MediaName, CString::new("Demo Synth Playback").unwrap());
+    props.set(
+        Prop::MediaName,
+        CString::new("Acoustic Grand Piano Demo").unwrap(),
+    );
 
     let params = PlaybackStreamParams {
         sample_spec: SampleSpec {
             format: SampleFormat::Float32Le,
-            channels: 1,
+            channels: 2,
             sample_rate,
         },
-        channel_map: ChannelMap::new([ChannelPosition::Mono]),
+        channel_map: ChannelMap::new([ChannelPosition::FrontLeft, ChannelPosition::FrontRight]),
         sink_index: None,
         sink_name: server_info.default_sink_name,
         buffer_attr: BufferAttr {
@@ -305,33 +779,41 @@ fn start_playback_backend(
             adjust_latency: true,
             ..Default::default()
         },
-        cvolume: Some(ChannelVolume::norm(1)),
+        cvolume: Some(ChannelVolume::norm(2)),
         props,
         ..Default::default()
     };
 
-    let synth = Arc::new(Mutex::new(SongSynth::new(notes, sample_rate, lead_in_ms)));
+    let song_synth = SongSynth::with_pedals(notes, pedals, sample_rate, lead_in_ms);
+    let label = song_synth.engine_label().to_string();
+    let synth = Arc::new(Mutex::new(song_synth));
+
     let callback = move |buf: &mut [u8]| -> usize {
         if finished.load(Ordering::Relaxed) {
             buf.fill(0);
             return 0;
         }
 
-        let n_samples = buf.len() / 4;
-        if n_samples == 0 {
+        let n_frames = buf.len() / 8;
+        if n_frames == 0 {
             return 0;
         }
-        let mut mono = vec![0.0_f32; n_samples];
+        let mut left = vec![0.0_f32; n_frames];
+        let mut right = vec![0.0_f32; n_frames];
         let done = if let Ok(mut s) = synth.lock() {
-            let done = s.render_samples(&mut mono);
+            let done = s.render_stereo(&mut left, &mut right);
             song_time_ms.store(s.song_time_ms(), Ordering::Relaxed);
             done
         } else {
             true
         };
 
-        for (dst, &sample) in buf.chunks_exact_mut(4).zip(mono.iter()) {
-            dst.copy_from_slice(&sample.to_le_bytes());
+        for (dst, (&l, &r)) in buf
+            .chunks_exact_mut(8)
+            .zip(left.iter().zip(right.iter()))
+        {
+            dst[0..4].copy_from_slice(&l.to_le_bytes());
+            dst[4..8].copy_from_slice(&r.to_le_bytes());
         }
 
         if done {
@@ -340,16 +822,19 @@ fn start_playback_backend(
         if let Some(wake) = &wake_ui {
             wake();
         }
-        n_samples * 4
+        n_frames * 8
     };
 
     let stream = block_on(client.create_playback_stream(params, callback.as_playback_source()))
         .context("Audio output unavailable: failed to open playback stream")?;
 
-    Ok(PlaybackBackendHandle {
-        stream,
-        _client: client,
-    })
+    Ok((
+        PlaybackBackendHandle {
+            stream,
+            _client: client,
+        },
+        label,
+    ))
 }
 
 // ============================================================================
@@ -363,12 +848,12 @@ struct PlaybackBackendHandle {
 #[cfg(any(not(target_os = "linux"), feature = "cpal-alsa"))]
 fn start_playback_backend(
     notes: Vec<NoteEvent>,
+    pedals: Vec<PedalEvent>,
     lead_in_ms: i64,
     song_time_ms: Arc<AtomicI64>,
     finished: Arc<AtomicBool>,
     wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> Result<PlaybackBackendHandle> {
-    use anyhow::Context;
+) -> Result<(PlaybackBackendHandle, String)> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
     let host = cpal::default_host();
@@ -381,7 +866,9 @@ fn start_playback_backend(
 
     let sample_rate = supported.sample_rate().0;
     let channels = supported.channels() as usize;
-    let synth = Arc::new(Mutex::new(SongSynth::new(notes, sample_rate, lead_in_ms)));
+    let song_synth = SongSynth::with_pedals(notes, pedals, sample_rate, lead_in_ms);
+    let label = song_synth.engine_label().to_string();
+    let synth = Arc::new(Mutex::new(song_synth));
     let stream_config: cpal::StreamConfig = supported.clone().into();
     let err_fn = |err| {
         eprintln!("Demo playback stream error: {err}");
@@ -396,19 +883,32 @@ fn start_playback_backend(
             device.build_output_stream(
                 &stream_config,
                 move |data: &mut [f32], _| {
-                    let frames = data.len() / channels.max(1);
-                    let mut mono = vec![0.0_f32; frames];
+                    let ch = channels.max(1);
+                    let frames = data.len() / ch;
+                    let mut left = vec![0.0_f32; frames];
+                    let mut right = vec![0.0_f32; frames];
                     if !fin_c.load(Ordering::Relaxed) {
                         if let Ok(mut s) = synth_c.lock() {
-                            let done = s.render_samples(&mut mono);
+                            let done = s.render_stereo(&mut left, &mut right);
                             time_c.store(s.song_time_ms(), Ordering::Relaxed);
                             if done {
                                 fin_c.store(true, Ordering::Relaxed);
                             }
                         }
                     }
-                    for (frame, &m) in data.chunks_exact_mut(channels.max(1)).zip(mono.iter()) {
-                        frame.fill(m);
+                    for (frame, (&l, &r)) in data
+                        .chunks_exact_mut(ch)
+                        .zip(left.iter().zip(right.iter()))
+                    {
+                        if ch == 1 {
+                            frame[0] = (l + r) * 0.5;
+                        } else {
+                            frame[0] = l;
+                            frame[1] = r;
+                            for extra in &mut frame[2..] {
+                                *extra = (l + r) * 0.5;
+                            }
+                        }
                     }
                     if let Some(wake) = &wake_c {
                         wake();
@@ -426,19 +926,34 @@ fn start_playback_backend(
             device.build_output_stream(
                 &stream_config,
                 move |data: &mut [i16], _| {
-                    let frames = data.len() / channels.max(1);
-                    let mut mono = vec![0.0_f32; frames];
+                    let ch = channels.max(1);
+                    let frames = data.len() / ch;
+                    let mut left = vec![0.0_f32; frames];
+                    let mut right = vec![0.0_f32; frames];
                     if !fin_c.load(Ordering::Relaxed) {
                         if let Ok(mut s) = synth_c.lock() {
-                            let done = s.render_samples(&mut mono);
+                            let done = s.render_stereo(&mut left, &mut right);
                             time_c.store(s.song_time_ms(), Ordering::Relaxed);
                             if done {
                                 fin_c.store(true, Ordering::Relaxed);
                             }
                         }
                     }
-                    for (frame, &m) in data.chunks_exact_mut(channels.max(1)).zip(mono.iter()) {
-                        frame.fill((m.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
+                    let to_i16 = |v: f32| (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                    for (frame, (&l, &r)) in data
+                        .chunks_exact_mut(ch)
+                        .zip(left.iter().zip(right.iter()))
+                    {
+                        if ch == 1 {
+                            frame[0] = to_i16((l + r) * 0.5);
+                        } else {
+                            frame[0] = to_i16(l);
+                            frame[1] = to_i16(r);
+                            let mono = to_i16((l + r) * 0.5);
+                            for extra in &mut frame[2..] {
+                                *extra = mono;
+                            }
+                        }
                     }
                     if let Some(wake) = &wake_c {
                         wake();
@@ -454,7 +969,7 @@ fn start_playback_backend(
     stream
         .play()
         .context("Audio output unavailable: failed to start output stream")?;
-    Ok(PlaybackBackendHandle { _stream: stream })
+    Ok((PlaybackBackendHandle { _stream: stream }, label))
 }
 
 #[cfg(test)]
@@ -478,36 +993,64 @@ mod tests {
         // First 80ms before note onset -> silence.
         let mut lead_buf = vec![0.0_f32; (sr as usize * 80) / 1000];
         assert!(!synth.render_samples(&mut lead_buf));
-        assert!(lead_buf.iter().all(|&s| s == 0.0));
+        assert!(lead_buf.iter().all(|&s| s.abs() < 1e-6));
 
         // Advance into the active note and capture a pitch-detection window.
-        let mut skip = vec![0.0_f32; (sr as usize * 40) / 1000];
+        let mut skip = vec![0.0_f32; (sr as usize * 60) / 1000];
         synth.render_samples(&mut skip);
         let mut note_buf = vec![0.0_f32; 4096];
         synth.render_samples(&mut note_buf);
 
         let peak = note_buf.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
-        assert!(peak > 0.05 && peak <= 1.0, "peak={peak}");
+        assert!(peak > 0.03 && peak <= 1.0, "peak={peak} ({})", synth.engine_label());
 
         let mut det = RealtimePitchDetector::new(PitchDetectorConfig {
             sample_rate: sr,
             ..Default::default()
         });
         let detected = det
-            .detect_window(&note_buf, 150)
+            .detect_window(&note_buf, 160)
             .expect("synth note should be clearly pitched");
         assert_eq!(detected.pitch, 69);
 
         // Drain rest of song + release tail until finished.
         let mut drain = vec![0.0_f32; 4096];
         let mut finished = false;
-        for _ in 0..30 {
+        for _ in 0..40 {
             if synth.render_samples(&mut drain) {
                 finished = true;
                 break;
             }
         }
         assert!(finished);
+    }
+
+    #[test]
+    fn midi_schedule_orders_note_off_before_retrigger_note_on() {
+        let notes = vec![
+            NoteEvent {
+                pitch: 60,
+                start_time_ms: 0,
+                end_time_ms: 500,
+                velocity: 0.8,
+            },
+            NoteEvent {
+                pitch: 60,
+                start_time_ms: 500,
+                end_time_ms: 900,
+                velocity: 0.8,
+            },
+        ];
+        let (schedule, _) = build_midi_schedule(&notes, &[], 48_000);
+        // At 500ms (24_000 samples), NoteOff MUST precede NoteOn so the re-strike sounds!
+        let at_500: Vec<MidiScheduleKind> = schedule
+            .iter()
+            .filter(|e| e.sample_pos == 24_000)
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(at_500.len(), 2);
+        assert!(matches!(at_500[0], MidiScheduleKind::NoteOff { pitch: 60 }));
+        assert!(matches!(at_500[1], MidiScheduleKind::NoteOn { pitch: 60, .. }));
     }
 
     #[test]
@@ -518,7 +1061,7 @@ mod tests {
             end_time_ms: 200,
             velocity: 0.5,
         }];
-        match DemoPlaybackSession::start(notes, 100, None) {
+        match DemoPlaybackSession::start(notes, Vec::new(), 100, None) {
             Ok(session) => {
                 std::thread::sleep(Duration::from_millis(30));
                 drop(session);

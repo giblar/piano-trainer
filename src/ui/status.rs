@@ -354,6 +354,7 @@ pub struct StatusBarView<'a> {
     pub state: &'a AppState,
     pub mode: AppMode,
     pub is_demo_playing: bool,
+    pub demo_engine_label: Option<&'a str>,
     pub target_pitches: &'a [u8],
     pub hits: usize,
     pub total_steps: usize,
@@ -387,10 +388,16 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
                             action = StatusBarAction::StopDemo;
                         }
                         ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("Playing transcribed piano...")
-                                .color(theme::SUCCESS)
-                                .size(12.5),
+                        let demo_text = view
+                            .demo_engine_label
+                            .unwrap_or("Acoustic Grand Piano");
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(demo_text)
+                                    .color(theme::SUCCESS)
+                                    .size(12.0),
+                            )
+                            .wrap_mode(TextWrapMode::Truncate),
                         );
                     } else if is_active {
                         if ui.add(danger_button("Stop")).clicked() {

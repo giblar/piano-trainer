@@ -1,0 +1,848 @@
+//! Dedicated high-resolution acoustic piano transcription powered by ByteDance's
+//! CRNN note+pedal regression model (Kong et al., IEEE/ACM TASLP 2021, MAESTRO note F1 = 96.77%).
+//!
+//! Runs locally via `ort` (ONNX Runtime) using the CC-BY 4.0 ONNX export cached in the user's
+//! XDG/OS cache directory (`~/.cache/piano-trainer/models/piano_transcription.onnx`).
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::thread;
+
+use anyhow::{anyhow, Context, Result};
+use directories::ProjectDirs;
+use ort::session::builder::GraphOptimizationLevel;
+use ort::session::Session;
+use ort::value::TensorRef;
+
+use crate::transcription::basic_pitch::resample_mono;
+use crate::transcription::refine::track_reference_rms;
+use crate::types::{AudioData, NoteEvent, PIANO_MIN_MIDI};
+
+/// Official CC-BY 4.0 ONNX conversion of ByteDance's High-Resolution Piano Transcription model.
+pub const MODEL_URL: &str =
+    "https://huggingface.co/LanOss/mobimml-piano-transcription/resolve/main/piano_transcription.onnx";
+const MODEL_FILENAME: &str = "piano_transcription.onnx";
+const MIN_VALID_MODEL_BYTES: u64 = 50 * 1024 * 1024;
+
+pub const SAMPLE_RATE: u32 = 16_000;
+pub const SEGMENT_SECONDS: usize = 10;
+pub const SEGMENT_SAMPLES: usize = SAMPLE_RATE as usize * SEGMENT_SECONDS; // 160_000
+pub const HOP_SAMPLES: usize = SEGMENT_SAMPLES / 2; // 80_000 (50% overlap)
+pub const FRAMES_PER_SECOND: f64 = 100.0;
+pub const NUM_CLASSES: usize = 88;
+const LEAD_PAD_MS: u64 = 100;
+
+/// Detected sustain pedal press interval (MIDI CC 64).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PedalEvent {
+    pub start_time_ms: u64,
+    pub end_time_ms: u64,
+}
+
+/// Complete high-resolution piano transcription output (notes + sustain pedal).
+#[derive(Debug, Clone)]
+pub struct PianoTranscriptionResult {
+    pub notes: Vec<NoteEvent>,
+    pub pedals: Vec<PedalEvent>,
+}
+
+/// Post-processing thresholds matching Kong et al. (2021) `RegressionPostProcessor`.
+#[derive(Debug, Clone, Copy)]
+pub struct PianoOnnxConfig {
+    pub onset_threshold: f32,
+    pub offset_threshold: f32,
+    pub frame_threshold: f32,
+    pub pedal_offset_threshold: f32,
+    /// Minimum normalized velocity (`0.0..=1.0`) to keep a detected note.
+    pub min_velocity: f32,
+    /// Minimum note duration in milliseconds.
+    pub min_duration_ms: u64,
+    /// Minimum local waveform RMS relative to track 90th-percentile RMS (rejects room noise/footsteps).
+    pub min_local_rms_ratio: f32,
+}
+
+impl Default for PianoOnnxConfig {
+    fn default() -> Self {
+        Self {
+            onset_threshold: 0.35,
+            offset_threshold: 0.30,
+            frame_threshold: 0.12,
+            pedal_offset_threshold: 0.22,
+            min_velocity: 0.14,
+            min_duration_ms: 40,
+            min_local_rms_ratio: 0.035,
+        }
+    }
+}
+
+/// Return the cache directory for `piano-trainer` models (e.g. `~/.cache/piano-trainer/models`).
+pub fn model_cache_dir() -> PathBuf {
+    if let Some(dirs) = ProjectDirs::from("com", "piano-trainer", "piano-trainer") {
+        dirs.cache_dir().join("models")
+    } else {
+        std::env::temp_dir().join("piano-trainer").join("models")
+    }
+}
+
+/// Return the expected local path of `piano_transcription.onnx`.
+pub fn model_cache_path() -> PathBuf {
+    model_cache_dir().join(MODEL_FILENAME)
+}
+
+/// Ensure `piano_transcription.onnx` is present in the local cache, downloading it once if needed.
+pub fn ensure_model<F>(on_progress: &F) -> Result<PathBuf>
+where
+    F: Fn(&str, f32),
+{
+    let path = model_cache_path();
+    if fs::metadata(&path)
+        .map(|m| m.is_file() && m.len() >= MIN_VALID_MODEL_BYTES)
+        .unwrap_or(false)
+    {
+        return Ok(path);
+    }
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).context("failed to create model cache directory")?;
+    }
+
+    on_progress("Downloading High-Res Piano AI model (~148 MB)...", 0.02);
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .context("failed to create HTTP client for model download")?;
+
+    let mut resp = client
+        .get(MODEL_URL)
+        .send()
+        .context("failed to download High-Res Piano AI model")?
+        .error_for_status()
+        .context("HTTP error downloading High-Res Piano AI model")?;
+
+    let total = resp.content_length().unwrap_or(0);
+    let part_path = path.with_extension("onnx.part");
+    let mut file = File::create(&part_path).context("failed to create temporary model file")?;
+
+    let mut buf = [0u8; 64 * 1024];
+    let mut downloaded: u64 = 0;
+    let mut last_pct: u64 = u64::MAX;
+
+    loop {
+        let n = resp
+            .read(&mut buf)
+            .context("error reading High-Res Piano AI model stream")?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .context("error writing High-Res Piano AI model to cache")?;
+        downloaded += n as u64;
+
+        if total > 0 {
+            let frac = (downloaded as f32 / total as f32).clamp(0.0, 1.0);
+            let pct = (frac * 100.0).round() as u64;
+            if pct != last_pct {
+                last_pct = pct;
+                let mb_done = downloaded as f64 / (1024.0 * 1024.0);
+                let mb_total = total as f64 / (1024.0 * 1024.0);
+                on_progress(
+                    &format!("Downloading High-Res Piano AI ({mb_done:.0}/{mb_total:.0} MB)..."),
+                    frac * 0.25,
+                );
+            }
+        }
+    }
+    file.flush()?;
+    drop(file);
+
+    if downloaded < MIN_VALID_MODEL_BYTES {
+        let _ = fs::remove_file(&part_path);
+        return Err(anyhow!(
+            "downloaded piano model file was unexpectedly small ({downloaded} bytes)"
+        ));
+    }
+
+    fs::rename(&part_path, &path).context("failed to finalize cached piano model")?;
+    Ok(path)
+}
+
+/// Transcribe `audio` using ByteDance's High-Resolution Piano Transcription ONNX model.
+pub fn transcribe_piano_onnx<F>(
+    audio: &AudioData,
+    config: PianoOnnxConfig,
+    on_progress: F,
+) -> Result<PianoTranscriptionResult>
+where
+    F: Fn(&str, f32),
+{
+    let model_path = ensure_model(&on_progress)?;
+    transcribe_piano_onnx_with_model(audio, &model_path, config, on_progress)
+}
+
+/// Transcribe `audio` using a specific local `piano_transcription.onnx` file path.
+pub fn transcribe_piano_onnx_with_model<F>(
+    audio: &AudioData,
+    model_path: &Path,
+    config: PianoOnnxConfig,
+    on_progress: F,
+) -> Result<PianoTranscriptionResult>
+where
+    F: Fn(&str, f32),
+{
+    if audio.samples.is_empty() || audio.sample_rate == 0 {
+        on_progress("Piano transcription complete", 1.0);
+        return Ok(PianoTranscriptionResult {
+            notes: Vec::new(),
+            pedals: Vec::new(),
+        });
+    }
+
+    on_progress("Resampling piano audio to 16 kHz...", 0.05);
+    let resampled = resample_mono(&audio.samples, audio.sample_rate, SAMPLE_RATE);
+    if resampled.is_empty() {
+        return Ok(PianoTranscriptionResult {
+            notes: Vec::new(),
+            pedals: Vec::new(),
+        });
+    }
+
+    // Prepend 100ms of silence so notes struck right at t=0.000s sit safely inside
+    // the monotonic peak-picker window (neighbour = 2 frames = 20ms).
+    let lead_pad_samples = (SAMPLE_RATE as u64 * LEAD_PAD_MS / 1000) as usize;
+    let orig_padded_len = lead_pad_samples + resampled.len();
+    let total_len = orig_padded_len.div_ceil(SEGMENT_SAMPLES) * SEGMENT_SAMPLES;
+
+    let mut padded = vec![0.0_f32; total_len];
+    padded[lead_pad_samples..orig_padded_len].copy_from_slice(&resampled);
+
+    // Enframe with 50% overlap (hop = 5 seconds = 80,000 samples).
+    let mut segments: Vec<&[f32]> = Vec::new();
+    let mut pos = 0usize;
+    while pos + SEGMENT_SAMPLES <= padded.len() {
+        segments.push(&padded[pos..pos + SEGMENT_SAMPLES]);
+        pos += HOP_SAMPLES;
+    }
+    let n_segments = segments.len();
+
+    on_progress("Loading High-Res Piano AI neural network...", 0.12);
+    let threads = thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(4);
+
+    let mut session = Session::builder()
+        .map_err(|e| anyhow!("failed to create ORT SessionBuilder: {e}"))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| anyhow!("failed to set ORT optimization level: {e}"))?
+        .with_intra_threads(threads)
+        .map_err(|e| anyhow!("failed to set ORT intra threads: {e}"))?
+        .with_inter_threads(1)
+        .map_err(|e| anyhow!("failed to set ORT inter threads: {e}"))?
+        .commit_from_file(model_path)
+        .map_err(|e| anyhow!("failed to load piano_transcription.onnx: {e}"))?;
+
+    let mut seg_reg_onset: Vec<Vec<f32>> = Vec::with_capacity(n_segments);
+    let mut seg_reg_offset: Vec<Vec<f32>> = Vec::with_capacity(n_segments);
+    let mut seg_frame: Vec<Vec<f32>> = Vec::with_capacity(n_segments);
+    let mut seg_velocity: Vec<Vec<f32>> = Vec::with_capacity(n_segments);
+    let mut seg_pedal_offset: Vec<Vec<f32>> = Vec::with_capacity(n_segments);
+    let mut seg_pedal_frame: Vec<Vec<f32>> = Vec::with_capacity(n_segments);
+    let mut seg_frames = 0usize;
+
+    for (idx, seg) in segments.iter().enumerate() {
+        let frac = 0.15 + (idx as f32 / n_segments.max(1) as f32) * 0.78;
+        on_progress(
+            &format!(
+                "Transcribing piano (High-Res AI {}/{})...",
+                idx + 1,
+                n_segments
+            ),
+            frac,
+        );
+
+        let input_tensor = TensorRef::from_array_view(([1usize, SEGMENT_SAMPLES], *seg))
+            .map_err(|e| anyhow!("failed to build input tensor: {e}"))?;
+        let outputs = session
+            .run(ort::inputs![input_tensor])
+            .map_err(|e| anyhow!("High-Res Piano AI inference failed on chunk {idx}: {e}"))?;
+
+        let extract = |name: &str, fallback_idx: usize, expected_cols: usize| -> Result<(usize, Vec<f32>)> {
+            let val = outputs
+                .get(name)
+                .or_else(|| {
+                    if fallback_idx < outputs.len() {
+                        Some(&outputs[fallback_idx])
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| anyhow!("missing ONNX output '{name}' (index {fallback_idx})"))?;
+            let (shape, data) = val
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow!("failed to extract tensor '{name}': {e}"))?;
+            if shape.len() != 3 || shape[0] != 1 || shape[2] as usize != expected_cols {
+                return Err(anyhow!(
+                    "unexpected shape for '{name}': {:?} (expected [1, T, {expected_cols}])",
+                    shape
+                ));
+            }
+            Ok((shape[1] as usize, data.to_vec()))
+        };
+
+        let (t_on, reg_on) = extract("reg_onset_output", 0, NUM_CLASSES)?;
+        let (_, reg_off) = extract("reg_offset_output", 1, NUM_CLASSES)?;
+        let (_, frame) = extract("frame_output", 2, NUM_CLASSES)?;
+        let (_, vel) = extract("velocity_output", 3, NUM_CLASSES)?;
+        let (_, ped_off) = extract("reg_pedal_offset_output", 5, 1)?;
+        let (_, ped_fr) = extract("pedal_frame_output", 6, 1)?;
+
+        seg_frames = t_on;
+        seg_reg_onset.push(reg_on);
+        seg_reg_offset.push(reg_off);
+        seg_frame.push(frame);
+        seg_velocity.push(vel);
+        seg_pedal_offset.push(ped_off);
+        seg_pedal_frame.push(ped_fr);
+    }
+
+    on_progress("Decoding high-resolution piano notes & pedal...", 0.95);
+
+    let max_frames = ((orig_padded_len as f64 / SAMPLE_RATE as f64) * FRAMES_PER_SECOND).ceil() as usize;
+    let reg_onset = deframe(&seg_reg_onset, seg_frames, NUM_CLASSES, max_frames);
+    let reg_offset = deframe(&seg_reg_offset, seg_frames, NUM_CLASSES, max_frames);
+    let frame = deframe(&seg_frame, seg_frames, NUM_CLASSES, max_frames);
+    let velocity = deframe(&seg_velocity, seg_frames, NUM_CLASSES, max_frames);
+    let pedal_offset = deframe(&seg_pedal_offset, seg_frames, 1, max_frames);
+    let pedal_frame = deframe(&seg_pedal_frame, seg_frames, 1, max_frames);
+
+    let n_frames = reg_onset.len() / NUM_CLASSES;
+    let mut notes = decode_notes_regression(
+        &reg_onset,
+        &reg_offset,
+        &frame,
+        &velocity,
+        n_frames,
+        config,
+    );
+    let mut pedals = decode_pedals_regression(
+        &pedal_frame,
+        &pedal_offset,
+        n_frames,
+        config.pedal_offset_threshold,
+    );
+
+    // Remove the 100ms lead-in padding cleanly.
+    for n in &mut notes {
+        n.start_time_ms = n.start_time_ms.saturating_sub(LEAD_PAD_MS);
+        n.end_time_ms = n
+            .end_time_ms
+            .saturating_sub(LEAD_PAD_MS)
+            .max(n.start_time_ms + config.min_duration_ms);
+    }
+    for p in &mut pedals {
+        p.start_time_ms = p.start_time_ms.saturating_sub(LEAD_PAD_MS);
+        p.end_time_ms = p.end_time_ms.saturating_sub(LEAD_PAD_MS).max(p.start_time_ms);
+    }
+    pedals.retain(|p| p.end_time_ms > p.start_time_ms + 40);
+
+    // Reject room-noise / footsteps / chair-squeak hallucinations in near-silent sections.
+    notes = filter_silent_notes(notes, audio, config.min_local_rms_ratio);
+
+    notes.sort_by_key(|n| (n.start_time_ms, n.pitch));
+    on_progress("Piano transcription complete", 1.0);
+
+    Ok(PianoTranscriptionResult { notes, pedals })
+}
+
+/// Drop candidate notes whose local onset window RMS is below `min_local_rms_ratio` of the
+/// track's 90th-percentile RMS (prevents room noise, footsteps, or fades from spawning ghosts).
+pub fn filter_silent_notes(
+    notes: Vec<NoteEvent>,
+    audio: &AudioData,
+    min_local_rms_ratio: f32,
+) -> Vec<NoteEvent> {
+    if notes.is_empty() || min_local_rms_ratio <= 0.0 || audio.samples.is_empty() || audio.sample_rate == 0 {
+        return notes;
+    }
+    let ref_rms = track_reference_rms(audio);
+    if ref_rms <= 1e-5 {
+        return Vec::new();
+    }
+    let sr = audio.sample_rate as f64;
+    let floor = ref_rms * min_local_rms_ratio;
+
+    notes
+        .into_iter()
+        .filter(|n| {
+            let s0 = ((n.start_time_ms as f64 / 1000.0) * sr) as usize;
+            let s0 = s0.min(audio.samples.len());
+            let probe_ms = (n.end_time_ms.saturating_sub(n.start_time_ms)).clamp(60, 140);
+            let s1 = (((n.start_time_ms + probe_ms) as f64 / 1000.0) * sr) as usize;
+            let s1 = s1.min(audio.samples.len()).max(s0);
+            let seg = &audio.samples[s0..s1];
+            if seg.is_empty() {
+                return false;
+            }
+            let sum_sq: f32 = seg
+                .iter()
+                .map(|&x| if x.is_finite() { x * x } else { 0.0 })
+                .sum();
+            let local_rms = (sum_sq / seg.len() as f32).sqrt();
+            local_rms >= floor
+        })
+        .collect()
+}
+
+/// Reassemble 50%-overlapped 10-second segment predictions into one continuous frame matrix,
+/// matching Kong et al.'s `PianoTranscription.deframe`.
+pub fn deframe(
+    segments: &[Vec<f32>],
+    seg_frames: usize,
+    cols: usize,
+    max_frames: usize,
+) -> Vec<f32> {
+    if segments.is_empty() || seg_frames == 0 || cols == 0 {
+        return Vec::new();
+    }
+    if segments.len() == 1 {
+        let take_frames = seg_frames.min(max_frames);
+        return segments[0][..take_frames * cols].to_vec();
+    }
+
+    // Drop the trailing center-padded frame (1001 -> 1000, divisible by 4).
+    let usable = if seg_frames > 1 {
+        seg_frames - 1
+    } else {
+        seg_frames
+    };
+    let q1 = usable / 4;
+    let q3 = (usable * 3) / 4;
+
+    let mut out = Vec::with_capacity(max_frames.min(usable * segments.len()) * cols);
+
+    // First segment: [0..q3]
+    out.extend_from_slice(&segments[0][..q3 * cols]);
+    // Middle segments: [q1..q3]
+    for seg in &segments[1..segments.len() - 1] {
+        out.extend_from_slice(&seg[q1 * cols..q3 * cols]);
+    }
+    // Last segment: [q1..usable]
+    let last = segments.last().unwrap();
+    out.extend_from_slice(&last[q1 * cols..usable * cols]);
+
+    let max_elems = max_frames * cols;
+    if out.len() > max_elems {
+        out.truncate(max_elems);
+    }
+    out
+}
+
+fn is_monotonic_neighbour(x: &[f32], n: usize, neighbour: usize) -> bool {
+    for i in 0..neighbour {
+        if x[n - i] < x[n - i - 1] {
+            return false;
+        }
+        if x[n + i] < x[n + i + 1] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Binarize a 1-D regression curve into local peaks + sub-frame shifts (Section III-D of Kong et al.).
+fn binarize_regression_column(
+    x: &[f32],
+    threshold: f32,
+    neighbour: usize,
+) -> (Vec<bool>, Vec<f32>) {
+    let n_frames = x.len();
+    let mut binary = vec![false; n_frames];
+    let mut shifts = vec![0.0_f32; n_frames];
+
+    if n_frames <= neighbour * 2 {
+        return (binary, shifts);
+    }
+
+    for n in neighbour..(n_frames - neighbour) {
+        if x[n] > threshold && is_monotonic_neighbour(x, n, neighbour) {
+            binary[n] = true;
+            let shift = if x[n - 1] > x[n + 1] {
+                let denom = x[n] - x[n + 1];
+                if denom.abs() > 1e-6 {
+                    (x[n + 1] - x[n - 1]) / denom * 0.5
+                } else {
+                    0.0
+                }
+            } else {
+                let denom = x[n] - x[n - 1];
+                if denom.abs() > 1e-6 {
+                    (x[n + 1] - x[n - 1]) / denom * 0.5
+                } else {
+                    0.0
+                }
+            };
+            shifts[n] = shift.clamp(-0.5, 0.5);
+        }
+    }
+
+    (binary, shifts)
+}
+
+/// Convert deframed ByteDance regression outputs into discrete [`NoteEvent`]s.
+pub fn decode_notes_regression(
+    reg_onset: &[f32],
+    reg_offset: &[f32],
+    frame: &[f32],
+    velocity: &[f32],
+    n_frames: usize,
+    config: PianoOnnxConfig,
+) -> Vec<NoteEvent> {
+    let mut notes = Vec::new();
+    if n_frames == 0 {
+        return notes;
+    }
+
+    let mut onset_col = vec![0.0_f32; n_frames];
+    let mut offset_col = vec![0.0_f32; n_frames];
+    let mut frame_col = vec![0.0_f32; n_frames];
+    let mut vel_col = vec![0.0_f32; n_frames];
+
+    for key in 0..NUM_CLASSES {
+        for t in 0..n_frames {
+            let idx = t * NUM_CLASSES + key;
+            onset_col[t] = reg_onset[idx];
+            offset_col[t] = reg_offset[idx];
+            frame_col[t] = frame[idx];
+            vel_col[t] = velocity[idx];
+        }
+
+        let (onset_bin, onset_shift) =
+            binarize_regression_column(&onset_col, config.onset_threshold, 2);
+        let (offset_bin, offset_shift) =
+            binarize_regression_column(&offset_col, config.offset_threshold, 4);
+
+        let pitch = PIANO_MIN_MIDI + key as u8;
+        let mut bgn: Option<usize> = None;
+        let mut frame_disappear: Option<usize> = None;
+        let mut offset_occur: Option<usize> = None;
+
+        for i in 0..n_frames {
+            if onset_bin[i] {
+                if let Some(prev_bgn) = bgn {
+                    let fin = i.saturating_sub(1);
+                    push_decoded_note(
+                        &mut notes,
+                        pitch,
+                        prev_bgn,
+                        fin,
+                        onset_shift[prev_bgn],
+                        0.0,
+                        vel_col[prev_bgn],
+                        config,
+                    );
+                    frame_disappear = None;
+                    offset_occur = None;
+                }
+                bgn = Some(i);
+            }
+
+            if let Some(cur_bgn) = bgn {
+                if i > cur_bgn {
+                    if frame_col[i] <= config.frame_threshold && frame_disappear.is_none() {
+                        frame_disappear = Some(i);
+                    }
+                    if offset_bin[i] && offset_occur.is_none() {
+                        offset_occur = Some(i);
+                    }
+
+                    if let Some(fd) = frame_disappear {
+                        let fin = match offset_occur {
+                            Some(oo) if oo.saturating_sub(cur_bgn) > fd.saturating_sub(oo) => oo,
+                            _ => fd,
+                        };
+                        push_decoded_note(
+                            &mut notes,
+                            pitch,
+                            cur_bgn,
+                            fin,
+                            onset_shift[cur_bgn],
+                            offset_shift[fin],
+                            vel_col[cur_bgn],
+                            config,
+                        );
+                        bgn = None;
+                        frame_disappear = None;
+                        offset_occur = None;
+                    } else if i - cur_bgn >= 600 || i + 1 == n_frames {
+                        push_decoded_note(
+                            &mut notes,
+                            pitch,
+                            cur_bgn,
+                            i,
+                            onset_shift[cur_bgn],
+                            offset_shift[i],
+                            vel_col[cur_bgn],
+                            config,
+                        );
+                        bgn = None;
+                        frame_disappear = None;
+                        offset_occur = None;
+                    }
+                }
+            }
+        }
+    }
+
+    notes.sort_by_key(|n| (n.start_time_ms, n.pitch));
+    notes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_decoded_note(
+    notes: &mut Vec<NoteEvent>,
+    pitch: u8,
+    bgn: usize,
+    fin: usize,
+    bgn_shift: f32,
+    fin_shift: f32,
+    vel: f32,
+    config: PianoOnnxConfig,
+) {
+    let vel = if vel.is_finite() {
+        vel.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if vel < config.min_velocity {
+        return;
+    }
+    let start_s = ((bgn as f64 + bgn_shift as f64) / FRAMES_PER_SECOND).max(0.0);
+    let end_s = ((fin as f64 + fin_shift as f64) / FRAMES_PER_SECOND).max(start_s);
+    let start_ms = (start_s * 1000.0).round() as u64;
+    let end_ms = ((end_s * 1000.0).round() as u64).max(start_ms + config.min_duration_ms);
+    if end_ms.saturating_sub(start_ms) < config.min_duration_ms {
+        return;
+    }
+    notes.push(NoteEvent {
+        pitch,
+        start_time_ms: start_ms,
+        end_time_ms: end_ms,
+        velocity: vel,
+    });
+}
+
+/// Convert deframed ByteDance sustain-pedal predictions into [`PedalEvent`] intervals.
+pub fn decode_pedals_regression(
+    pedal_frame: &[f32],
+    reg_pedal_offset: &[f32],
+    n_frames: usize,
+    pedal_offset_threshold: f32,
+) -> Vec<PedalEvent> {
+    let mut pedals = Vec::new();
+    if n_frames < 12 || pedal_frame.len() < n_frames || reg_pedal_offset.len() < n_frames {
+        return pedals;
+    }
+
+    let frame_threshold = 0.5_f32;
+    let (offset_bin, offset_shift) =
+        binarize_regression_column(&reg_pedal_offset[..n_frames], pedal_offset_threshold, 4);
+
+    let mut bgn: Option<usize> = None;
+    let mut frame_disappear: Option<usize> = None;
+    let mut offset_occur: Option<usize> = None;
+
+    for i in 1..n_frames {
+        if pedal_frame[i] >= frame_threshold
+            && pedal_frame[i] > pedal_frame[i - 1]
+            && bgn.is_none()
+        {
+            bgn = Some(i);
+        }
+
+        if let Some(cur_bgn) = bgn {
+            if i > cur_bgn {
+                if pedal_frame[i] <= frame_threshold && frame_disappear.is_none() {
+                    frame_disappear = Some(i);
+                }
+                if offset_bin[i] && offset_occur.is_none() {
+                    offset_occur = Some(i);
+                }
+
+                let finish = if let Some(oo) = offset_occur {
+                    Some(oo)
+                } else if let Some(fd) = frame_disappear {
+                    if i.saturating_sub(fd) >= 10 {
+                        Some(fd)
+                    } else {
+                        None
+                    }
+                } else if i + 1 == n_frames {
+                    Some(i)
+                } else {
+                    None
+                };
+
+                if let Some(fin) = finish {
+                    let start_ms = ((cur_bgn as f64 / FRAMES_PER_SECOND) * 1000.0).round() as u64;
+                    let end_ms = (((fin as f64 + offset_shift[fin] as f64) / FRAMES_PER_SECOND)
+                        * 1000.0)
+                        .round()
+                        .max(start_ms as f64) as u64;
+                    pedals.push(PedalEvent {
+                        start_time_ms: start_ms,
+                        end_time_ms: end_ms,
+                    });
+                    bgn = None;
+                    frame_disappear = None;
+                    offset_occur = None;
+                }
+            }
+        }
+    }
+
+    pedals
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deframe_stitches_overlapping_segments_with_exact_kong_boundaries() {
+        // 3 segments, each 9 frames (8 usable + 1 center frame), 1 column.
+        let seg0: Vec<f32> = (0..9).map(|i| i as f32).collect();
+        let seg1: Vec<f32> = (0..9).map(|i| 100.0 + i as f32).collect();
+        let seg2: Vec<f32> = (0..9).map(|i| 200.0 + i as f32).collect();
+
+        // usable = 8, q1 = 2, q3 = 6
+        // seg0[0..6] (6) + seg1[2..6] (4) + seg2[2..8] (6) = 16 frames
+        let stitched = deframe(&[seg0, seg1, seg2], 9, 1, 16);
+        assert_eq!(stitched.len(), 16);
+        assert_eq!(&stitched[0..6], &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(&stitched[6..10], &[102.0, 103.0, 104.0, 105.0]);
+        assert_eq!(&stitched[10..16], &[202.0, 203.0, 204.0, 205.0, 206.0, 207.0]);
+    }
+
+    #[test]
+    fn regression_decoder_extracts_exact_onset_offset_and_velocity() {
+        let n_frames = 120;
+        let mut reg_onset = vec![0.0_f32; n_frames * NUM_CLASSES];
+        let mut reg_offset = vec![0.0_f32; n_frames * NUM_CLASSES];
+        let mut frame = vec![0.0_f32; n_frames * NUM_CLASSES];
+        let mut velocity = vec![0.0_f32; n_frames * NUM_CLASSES];
+
+        let key = (60 - PIANO_MIN_MIDI) as usize; // C4
+        // Triangular onset peak centered at frame 20 (200ms)
+        let onset_vals = [(18, 0.1), (19, 0.5), (20, 0.9), (21, 0.5), (22, 0.1)];
+        for (t, v) in onset_vals {
+            reg_onset[t * NUM_CLASSES + key] = v;
+        }
+        for t in 20..70 {
+            frame[t * NUM_CLASSES + key] = 0.85;
+            velocity[t * NUM_CLASSES + key] = 0.72;
+        }
+        // Triangular offset peak centered at frame 68 (680ms)
+        for d in -4i32..=4 {
+            let t = (68 + d) as usize;
+            reg_offset[t * NUM_CLASSES + key] = 0.85 - 0.15 * d.abs() as f32;
+        }
+
+        let notes = decode_notes_regression(
+            &reg_onset,
+            &reg_offset,
+            &frame,
+            &velocity,
+            n_frames,
+            PianoOnnxConfig::default(),
+        );
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].pitch, 60);
+        assert_eq!(notes[0].start_time_ms, 200);
+        assert_eq!(notes[0].end_time_ms, 680);
+        assert!((notes[0].velocity - 0.72).abs() < 0.01);
+    }
+
+    #[test]
+    fn filter_silent_notes_drops_room_noise_but_keeps_real_notes() {
+        let sr = 16_000u32;
+        let mut samples = vec![0.0005_f32; sr as usize * 3]; // 3 seconds of room floor
+        // Strong real piano note at 1.0..2.0s
+        for i in (sr as usize)..(sr as usize * 2) {
+            let t = i as f32 / sr as f32;
+            samples[i] = 0.25 * (std::f32::consts::TAU * 440.0 * t).sin();
+        }
+        let audio = AudioData {
+            samples,
+            sample_rate: sr,
+            duration_secs: 3.0,
+        };
+        let notes = vec![
+            NoteEvent {
+                pitch: 69,
+                start_time_ms: 1000,
+                end_time_ms: 1900,
+                velocity: 0.7,
+            },
+            NoteEvent {
+                pitch: 72,
+                start_time_ms: 2500, // during room floor / footsteps silence
+                end_time_ms: 2700,
+                velocity: 0.2,
+            },
+        ];
+
+        let kept = filter_silent_notes(notes, &audio, 0.035);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].pitch, 69);
+    }
+
+    #[test]
+    fn pedal_regression_decoder_extracts_sustain_intervals() {
+        let n_frames = 100;
+        let mut pedal_frame = vec![0.0_f32; n_frames];
+        let mut pedal_offset = vec![0.0_f32; n_frames];
+        for v in &mut pedal_frame[15..65] {
+            *v = 0.9;
+        }
+        for d in -4i32..=4 {
+            pedal_offset[(64 + d) as usize] = 0.8 - 0.15 * d.abs() as f32;
+        }
+        let pedals = decode_pedals_regression(&pedal_frame, &pedal_offset, n_frames, 0.22);
+        assert_eq!(pedals.len(), 1);
+        assert_eq!(pedals[0].start_time_ms, 150);
+        assert_eq!(pedals[0].end_time_ms, 640);
+    }
+
+    #[test]
+    #[ignore = "uses cached/downloaded High-Res Piano ONNX model (~148 MB) and runs real CPU inference"]
+    fn verify_high_res_piano_onnx_live() {
+        use crate::audio::synth::SongSynth;
+
+        let sr = 44_100u32;
+        let chord = vec![
+            NoteEvent { pitch: 60, start_time_ms: 300, end_time_ms: 1400, velocity: 0.8 },
+            NoteEvent { pitch: 64, start_time_ms: 300, end_time_ms: 1400, velocity: 0.8 },
+            NoteEvent { pitch: 67, start_time_ms: 300, end_time_ms: 1400, velocity: 0.8 },
+        ];
+        let mut synth = SongSynth::new(chord, sr, 0);
+        let mut mono = vec![0.0_f32; sr as usize * 2];
+        synth.render_samples(&mut mono);
+
+        let audio = AudioData {
+            samples: mono,
+            sample_rate: sr,
+            duration_secs: 2.0,
+        };
+        let res = transcribe_piano_onnx(&audio, PianoOnnxConfig::default(), |stage, p| {
+            println!("[{:3.0}%] {stage}", p * 100.0);
+        })
+        .expect("High-Res Piano ONNX live inference should succeed");
+
+        let pitches: Vec<u8> = res.notes.iter().map(|n| n.pitch).collect();
+        println!("Round-trip Yamaha Grand -> ByteDance Piano AI detected: {pitches:?}");
+        assert!(pitches.contains(&60), "expected C4 in {pitches:?}");
+        assert!(pitches.contains(&64), "expected E4 in {pitches:?}");
+        assert!(pitches.contains(&67), "expected G4 in {pitches:?}");
+    }
+}

@@ -11,6 +11,7 @@ use crate::engine::comparator::{ComparatorConfig, ComparisonOutcome, NoteCompara
 use crate::engine::game::{GameEngine, GameHitOutcome};
 use crate::pitch::detector::PitchDetectorConfig;
 use crate::transcription::basic_pitch::{self, TranscriptionEvent};
+use crate::transcription::piano_onnx::PedalEvent;
 use crate::types::{AppMode, AppState, NoteEvent};
 use crate::ui::anim::PianoAnimState;
 use crate::ui::highway::{paint_highway, ResultsAction, DEFAULT_LOOK_AHEAD_MS};
@@ -30,6 +31,7 @@ pub struct PianoTrainerApp {
     analysis_stage: String,
     transcription_progress: f32,
     raw_notes: Vec<NoteEvent>,
+    raw_pedals: Vec<PedalEvent>,
     comparator: Option<NoteComparator>,
     game: Option<GameEngine>,
     /// True while interactive Game Mode is actively advancing/waiting on the player.
@@ -58,6 +60,7 @@ impl Default for PianoTrainerApp {
             analysis_stage: String::new(),
             transcription_progress: 0.0,
             raw_notes: Vec::new(),
+            raw_pedals: Vec::new(),
             comparator: None,
             game: None,
             game_running: false,
@@ -124,6 +127,7 @@ impl PianoTrainerApp {
         self.analysis_stage = "Decoding audio file...".to_string();
         self.transcription_progress = 0.0;
         self.raw_notes.clear();
+        self.raw_pedals.clear();
         self.comparator = None;
         self.game = None;
         self.last_feedback = None;
@@ -210,7 +214,12 @@ impl PianoTrainerApp {
         let wake_ctx = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_ctx.request_repaint());
 
-        match DemoPlaybackSession::start(self.raw_notes.clone(), DEMO_LEAD_IN_MS, Some(wake)) {
+        match DemoPlaybackSession::start(
+            self.raw_notes.clone(),
+            self.raw_pedals.clone(),
+            DEMO_LEAD_IN_MS,
+            Some(wake),
+        ) {
             Ok(session) => {
                 self.demo_session = Some(session);
                 self.last_frame_time_s = Some(now_s);
@@ -396,10 +405,11 @@ impl PianoTrainerApp {
                         self.transcription_progress = fraction;
                         self.analysis_stage = stage;
                     }
-                    TranscriptionEvent::Finished(notes) => {
+                    TranscriptionEvent::Finished { notes, pedals } => {
                         self.transcription_progress = 1.0;
                         self.analysis_stage.clear();
                         self.raw_notes = notes;
+                        self.raw_pedals = pedals;
                         self.rebuild_engines(now_s);
 
                         self.state = if self.raw_notes.is_empty() {
@@ -616,10 +626,15 @@ impl eframe::App for PianoTrainerApp {
                     },
                 };
 
+                let demo_engine_label = self
+                    .demo_session
+                    .as_ref()
+                    .map(DemoPlaybackSession::engine_label);
                 let view = StatusBarView {
                     state: &self.state,
                     mode: self.mode,
                     is_demo_playing: is_demo,
+                    demo_engine_label,
                     target_pitches: &self.piano_anim.target_pitches,
                     hits,
                     total_steps,

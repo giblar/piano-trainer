@@ -63,3 +63,10 @@
 - [x] Added piano-focused Basic Pitch tuning & post-processing (`src/transcription/refine.rs`: pitch-stability vocal rejection, harmonic overtone de-ghosting, weak bleed floor, stutter merge, 5-note chord cap)
 - [x] Added offline DSP piano-band fallback & verified live HTDemucs ONNX inference + model caching
 - [x] A/B calibrated transcription on real song (*Harum Manis — Tubuh Yang Padam Tersulut*): added neural `onset_peak` + waveform RMS/Goertzel spectral verification (`f0` & `2*f0`), sustain-split merging, sub-harmonic & overtone de-ghosting, and upgraded acoustic piano synth timbre
+
+## Phase 11: Real Sampled Grand Piano Engine & Dedicated High-Res Piano AI
+- [x] Integrated `rustysynth` (pure-Rust SoundFont 2 engine) with stereo 48 kHz acoustic grand piano playback, MIDI sustain pedal (CC 64), velocity curves, and concert reverb (`src/audio/synth.rs`)
+- [x] Added automatic SoundFont discovery & caching: FreePats Yamaha Disklavier Pro Grand Piano (`YDP-GrandPiano.sf2`, CC-BY 3.0) with system SF2 (`FluidR3`/`TimGM6mb`/`default-GM`) and pure-Rust fallback synth
+- [x] Integrated ByteDance High-Resolution Piano Transcription ONNX (`src/transcription/piano_onnx.rs`, Kong et al. 2021, MAESTRO note F1 = 96.77%, CC-BY 4.0) via existing `ort` runtime with auto-caching, 50% overlap deframing, sub-frame onset/offset regression, sustain pedal detection, and silence RMS gating
+- [x] Wired full pipeline: HTDemucs AI Piano Isolation -> ByteDance High-Res Piano AI (with automatic Basic Pitch + waveform verification offline fallback) -> Yamaha Grand Piano SF2 Demo playback with real sustain pedals
+- [x] A/B ear-verified on full *Harum Manis* (intro solo piano, full-band verse, roaring bowed-violin climax, and quiet solo outro) and added unit + live round-trip tests

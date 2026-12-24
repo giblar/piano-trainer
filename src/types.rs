@@ -44,6 +44,14 @@ pub enum AppState {
     Error(String),
 }
 
+/// Active interaction mode selected in the top bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppMode {
+    #[default]
+    Practice,
+    Game,
+}
+
 /// Decoded mono PCM audio data.
 #[derive(Debug, Clone)]
 pub struct AudioData {

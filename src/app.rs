@@ -8,11 +8,13 @@ use eframe::egui;
 use crate::audio::loader::{self, SUPPORTED_EXTENSIONS};
 use crate::audio::mic::{MicEvent, MicSession};
 use crate::engine::comparator::{ComparatorConfig, ComparisonOutcome, NoteComparator};
+use crate::engine::game::{GameEngine, GameHitOutcome};
 use crate::pitch::detector::PitchDetectorConfig;
 use crate::transcription::basic_pitch::{self, TranscriptionEvent};
-use crate::types::{AppState, AudioData, NoteEvent};
+use crate::types::{AppMode, AppState, AudioData, NoteEvent};
 use crate::ui::anim::PianoAnimState;
-use crate::ui::piano::draw_piano;
+use crate::ui::highway::{paint_highway, ResultsAction, DEFAULT_LOOK_AHEAD_MS};
+use crate::ui::piano::{compute_keyboard_layout, draw_piano, paint_piano_in_rect};
 use crate::ui::status::{
     draw_status_bar, draw_top_bar, FeedbackOutcome, LastFeedback, StatusBarAction, StatusBarView,
     TopBarAction,
@@ -26,11 +28,16 @@ enum LoadEvent {
 
 pub struct PianoTrainerApp {
     pub state: AppState,
+    mode: AppMode,
     file_name: Option<String>,
     duration_secs: Option<f32>,
     transcription_progress: f32,
     raw_notes: Vec<NoteEvent>,
     comparator: Option<NoteComparator>,
+    game: Option<GameEngine>,
+    /// `egui` clock timestamp (`now_s`) corresponding to `song_time_ms == 0`.
+    game_zero_time_s: Option<f64>,
+    look_ahead_ms: f32,
     allow_semitone_tolerance: bool,
     last_feedback: Option<LastFeedback>,
     piano_anim: PianoAnimState,
@@ -44,11 +51,15 @@ impl Default for PianoTrainerApp {
     fn default() -> Self {
         Self {
             state: AppState::Idle,
+            mode: AppMode::Practice,
             file_name: None,
             duration_secs: None,
             transcription_progress: 0.0,
             raw_notes: Vec::new(),
             comparator: None,
+            game: None,
+            game_zero_time_s: None,
+            look_ahead_ms: DEFAULT_LOOK_AHEAD_MS,
             allow_semitone_tolerance: false,
             last_feedback: None,
             piano_anim: PianoAnimState::default(),
@@ -73,6 +84,22 @@ impl PianoTrainerApp {
         }
     }
 
+    fn rebuild_engines(&mut self, now_s: f64) {
+        if self.raw_notes.is_empty() {
+            self.comparator = None;
+            self.game = None;
+            self.game_zero_time_s = None;
+        } else {
+            let cfg = self.comparator_config();
+            self.comparator = Some(NoteComparator::new(self.raw_notes.clone(), cfg.clone()));
+            self.game = Some(GameEngine::new(self.raw_notes.clone(), cfg));
+            self.game_zero_time_s = None;
+        }
+        self.last_feedback = None;
+        self.piano_anim.clear();
+        self.sync_target_highlight(now_s);
+    }
+
     fn open_audio_file(&mut self, ctx: &egui::Context) {
         let picked = rfd::FileDialog::new()
             .add_filter("Audio files (WAV, MP3, FLAC)", SUPPORTED_EXTENSIONS)
@@ -92,6 +119,8 @@ impl PianoTrainerApp {
         self.transcription_progress = 0.0;
         self.raw_notes.clear();
         self.comparator = None;
+        self.game = None;
+        self.game_zero_time_s = None;
         self.last_feedback = None;
         self.piano_anim.clear();
         self.transcription_rx = None;
@@ -114,14 +143,37 @@ impl PianoTrainerApp {
         self.load_rx = Some(rx);
     }
 
-    fn start_practice(&mut self, ctx: &egui::Context, now_s: f64) {
-        if let Some(cmp) = &mut self.comparator {
-            if cmp.is_completed() {
-                cmp.reset();
-                self.last_feedback = None;
-            }
-        } else {
+    fn switch_mode(&mut self, new_mode: AppMode, now_s: f64) {
+        if self.mode == new_mode {
             return;
+        }
+        self.stop_session();
+        self.mode = new_mode;
+        self.last_feedback = None;
+        self.piano_anim.clear();
+        self.sync_target_highlight(now_s);
+    }
+
+    fn start_session(&mut self, ctx: &egui::Context, now_s: f64) {
+        match self.mode {
+            AppMode::Practice => {
+                let Some(cmp) = &mut self.comparator else {
+                    return;
+                };
+                if cmp.is_completed() {
+                    cmp.reset();
+                    self.last_feedback = None;
+                }
+            }
+            AppMode::Game => {
+                let Some(game) = &mut self.game else {
+                    return;
+                };
+                game.reset();
+                self.last_feedback = None;
+                self.piano_anim.clear();
+                self.game_zero_time_s = Some(now_s + (game.lead_in_ms() as f64 / 1000.0));
+            }
         }
 
         self.stop_microphone();
@@ -136,6 +188,7 @@ impl PianoTrainerApp {
                 self.sync_target_highlight(now_s);
             }
             Err(err) => {
+                self.game_zero_time_s = None;
                 self.state = AppState::Error(err.to_string());
             }
         }
@@ -146,8 +199,9 @@ impl PianoTrainerApp {
         self.mic_rx.take();
     }
 
-    fn stop_practice(&mut self) {
+    fn stop_session(&mut self) {
         self.stop_microphone();
+        self.game_zero_time_s = None;
         if self.comparator.is_some() {
             self.state = AppState::ReadyToPractice;
         } else {
@@ -155,16 +209,37 @@ impl PianoTrainerApp {
         }
     }
 
-    fn restart_practice(&mut self, now_s: f64) {
-        if let Some(cmp) = &mut self.comparator {
-            cmp.reset();
+    fn restart_session(&mut self, ctx: &egui::Context, now_s: f64) {
+        let was_active = matches!(self.state, AppState::Practicing);
+        match self.mode {
+            AppMode::Practice => {
+                if let Some(cmp) = &mut self.comparator {
+                    cmp.reset();
+                }
+                self.last_feedback = None;
+                self.piano_anim.clear();
+                self.sync_target_highlight(now_s);
+            }
+            AppMode::Game => {
+                if let Some(game) = &mut self.game {
+                    game.reset();
+                }
+                self.last_feedback = None;
+                self.piano_anim.clear();
+                self.sync_target_highlight(now_s);
+                if was_active {
+                    self.start_session(ctx, now_s);
+                } else {
+                    self.game_zero_time_s = None;
+                }
+            }
         }
-        self.last_feedback = None;
-        self.piano_anim.clear();
-        self.sync_target_highlight(now_s);
     }
 
     fn skip_current_step(&mut self, now_s: f64) {
+        if self.mode != AppMode::Practice {
+            return;
+        }
         let missed_pitches = self
             .comparator
             .as_ref()
@@ -183,24 +258,48 @@ impl PianoTrainerApp {
         }
         self.sync_target_highlight(now_s);
         if completed && matches!(self.state, AppState::Practicing) {
-            self.stop_practice();
+            self.stop_session();
         }
     }
 
     fn set_semitone_tolerance(&mut self, enabled: bool, now_s: f64) {
         self.allow_semitone_tolerance = enabled;
         if !self.raw_notes.is_empty() {
-            let was_practicing = matches!(self.state, AppState::Practicing);
-            self.comparator = Some(NoteComparator::new(
-                self.raw_notes.clone(),
-                self.comparator_config(),
-            ));
-            self.last_feedback = None;
-            self.piano_anim.clear();
+            self.stop_session();
+            self.rebuild_engines(now_s);
+        }
+    }
+
+    fn tick_game_clock(&mut self, now_s: f64) {
+        if self.mode != AppMode::Game {
+            return;
+        }
+        let Some(zero_s) = self.game_zero_time_s else {
+            return;
+        };
+        let Some(game) = &mut self.game else {
+            return;
+        };
+
+        let song_time_ms = ((now_s - zero_s) * 1000.0).round() as i64;
+        let events = game.tick(song_time_ms);
+
+        if !events.newly_missed_pitches.is_empty() {
+            self.piano_anim
+                .trigger_missed(&events.newly_missed_pitches, now_s);
             self.sync_target_highlight(now_s);
-            if !was_practicing && matches!(self.state, AppState::ReadyToPractice) {
-                self.state = AppState::ReadyToPractice;
-            }
+        }
+
+        if events.all_resolved {
+            // Stop microphone immediately once final note is resolved; keep clock running
+            // briefly for end-of-song animations until results appear.
+            self.stop_microphone();
+        }
+
+        if events.show_results {
+            self.game_zero_time_s = None;
+            self.state = AppState::ReadyToPractice;
+            self.sync_target_highlight(now_s);
         }
     }
 
@@ -239,22 +338,15 @@ impl PianoTrainerApp {
                     TranscriptionEvent::Finished(notes) => {
                         self.transcription_progress = 1.0;
                         self.raw_notes = notes;
-                        self.last_feedback = None;
-                        self.piano_anim.clear();
+                        self.rebuild_engines(now_s);
 
-                        if self.raw_notes.is_empty() {
-                            self.comparator = None;
-                            self.state = AppState::Error(
+                        self.state = if self.raw_notes.is_empty() {
+                            AppState::Error(
                                 "No piano notes were detected in this audio file.".into(),
-                            );
+                            )
                         } else {
-                            self.comparator = Some(NoteComparator::new(
-                                self.raw_notes.clone(),
-                                self.comparator_config(),
-                            ));
-                            self.sync_target_highlight(now_s);
-                            self.state = AppState::ReadyToPractice;
-                        }
+                            AppState::ReadyToPractice
+                        };
                         keep_rx = false;
                         break;
                     }
@@ -277,42 +369,82 @@ impl PianoTrainerApp {
                     MicEvent::Note(detected) => {
                         self.piano_anim.trigger_pressed(detected.pitch, now_s);
 
-                        let outcome = self
-                            .comparator
-                            .as_mut()
-                            .map(|cmp| cmp.process_detected(&detected))
-                            .unwrap_or(ComparisonOutcome::Ignored);
-
-                        match outcome {
-                            ComparisonOutcome::Hit { detected_pitch, .. } => {
-                                self.piano_anim.trigger_hit(detected_pitch, now_s);
-                                self.last_feedback = Some(LastFeedback {
-                                    pitch: detected_pitch,
-                                    outcome: FeedbackOutcome::Correct,
-                                });
-                                self.sync_target_highlight(now_s);
-                                if self
+                        match self.mode {
+                            AppMode::Practice => {
+                                let outcome = self
                                     .comparator
-                                    .as_ref()
-                                    .map(NoteComparator::is_completed)
-                                    .unwrap_or(false)
-                                {
-                                    keep_mic = false;
-                                    self.state = AppState::ReadyToPractice;
-                                    break;
+                                    .as_mut()
+                                    .map(|cmp| cmp.process_detected(&detected))
+                                    .unwrap_or(ComparisonOutcome::Ignored);
+
+                                match outcome {
+                                    ComparisonOutcome::Hit { detected_pitch, .. } => {
+                                        self.piano_anim.trigger_hit(detected_pitch, now_s);
+                                        self.last_feedback = Some(LastFeedback {
+                                            pitch: detected_pitch,
+                                            outcome: FeedbackOutcome::Correct,
+                                        });
+                                        self.sync_target_highlight(now_s);
+                                        if self
+                                            .comparator
+                                            .as_ref()
+                                            .map(NoteComparator::is_completed)
+                                            .unwrap_or(false)
+                                        {
+                                            keep_mic = false;
+                                            self.state = AppState::ReadyToPractice;
+                                            break;
+                                        }
+                                    }
+                                    ComparisonOutcome::WrongPitch { detected_pitch, .. } => {
+                                        self.piano_anim.trigger_wrong(detected_pitch, now_s);
+                                        self.last_feedback = Some(LastFeedback {
+                                            pitch: detected_pitch,
+                                            outcome: FeedbackOutcome::Wrong,
+                                        });
+                                    }
+                                    ComparisonOutcome::Ignored => {}
                                 }
                             }
-                            ComparisonOutcome::WrongPitch { detected_pitch, .. } => {
-                                self.piano_anim.trigger_wrong(detected_pitch, now_s);
-                                self.last_feedback = Some(LastFeedback {
-                                    pitch: detected_pitch,
-                                    outcome: FeedbackOutcome::Wrong,
-                                });
+                            AppMode::Game => {
+                                let outcome = self
+                                    .game
+                                    .as_mut()
+                                    .map(|g| g.process_detected(&detected))
+                                    .unwrap_or(GameHitOutcome::Ignored);
+
+                                match outcome {
+                                    GameHitOutcome::Hit { detected_pitch, .. } => {
+                                        self.piano_anim.trigger_hit(detected_pitch, now_s);
+                                        self.last_feedback = Some(LastFeedback {
+                                            pitch: detected_pitch,
+                                            outcome: FeedbackOutcome::Correct,
+                                        });
+                                        self.sync_target_highlight(now_s);
+                                        if self
+                                            .game
+                                            .as_ref()
+                                            .map(GameEngine::is_all_resolved)
+                                            .unwrap_or(false)
+                                        {
+                                            keep_mic = false;
+                                            break;
+                                        }
+                                    }
+                                    GameHitOutcome::Wrong { detected_pitch, .. } => {
+                                        self.piano_anim.trigger_wrong(detected_pitch, now_s);
+                                        self.last_feedback = Some(LastFeedback {
+                                            pitch: detected_pitch,
+                                            outcome: FeedbackOutcome::Wrong,
+                                        });
+                                    }
+                                    GameHitOutcome::Ignored => {}
+                                }
                             }
-                            ComparisonOutcome::Ignored => {}
                         }
                     }
                     MicEvent::Error(err) => {
+                        self.game_zero_time_s = None;
                         self.state = AppState::Error(err);
                         keep_mic = false;
                         break;
@@ -329,11 +461,18 @@ impl PianoTrainerApp {
     }
 
     fn sync_target_highlight(&mut self, now_s: f64) {
-        let targets = self
-            .comparator
-            .as_ref()
-            .map(NoteComparator::current_target_pitches)
-            .unwrap_or_default();
+        let targets = match self.mode {
+            AppMode::Practice => self
+                .comparator
+                .as_ref()
+                .map(NoteComparator::current_target_pitches)
+                .unwrap_or_default(),
+            AppMode::Game => self
+                .game
+                .as_ref()
+                .map(GameEngine::active_target_pitches)
+                .unwrap_or_default(),
+        };
         self.piano_anim.sync_targets(targets, now_s);
     }
 }
@@ -341,10 +480,12 @@ impl PianoTrainerApp {
 impl eframe::App for PianoTrainerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now_s = ctx.input(|i| i.time);
+        self.tick_game_clock(now_s);
         self.poll_background_tasks(ctx, now_s);
 
         self.piano_anim.prune(now_s);
-        if self.piano_anim.has_active_animations(now_s) {
+        let game_animating = self.mode == AppMode::Game && self.game_zero_time_s.is_some();
+        if game_animating || self.piano_anim.has_active_animations(now_s) {
             ctx.request_repaint();
         } else if matches!(self.state, AppState::Practicing) {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -361,14 +502,17 @@ impl eframe::App for PianoTrainerApp {
                 let action = draw_top_bar(
                     ui,
                     &self.state,
+                    self.mode,
                     self.file_name.as_deref(),
                     self.duration_secs,
                     self.transcription_progress,
                     self.raw_notes.len(),
                 );
 
-                if action == TopBarAction::LoadFile {
-                    self.open_audio_file(ctx);
+                match action {
+                    TopBarAction::LoadFile => self.open_audio_file(ctx),
+                    TopBarAction::SelectMode(m) => self.switch_mode(m, now_s),
+                    TopBarAction::None => {}
                 }
             });
 
@@ -376,22 +520,34 @@ impl eframe::App for PianoTrainerApp {
             .frame(outer_margin)
             .show_separator_line(false)
             .show(ctx, |ui| {
-                let (hits, total_steps, current_step, completed) = match &self.comparator {
-                    Some(cmp) => (
-                        cmp.hits(),
-                        cmp.total_steps(),
-                        cmp.current_step_index(),
-                        cmp.is_completed(),
-                    ),
-                    None => (0, 0, 0, false),
+                let (hits, total_steps, progress_steps, completed) = match self.mode {
+                    AppMode::Practice => match &self.comparator {
+                        Some(cmp) => (
+                            cmp.hits(),
+                            cmp.total_steps(),
+                            cmp.current_step_index(),
+                            cmp.is_completed(),
+                        ),
+                        None => (0, 0, 0, false),
+                    },
+                    AppMode::Game => match &self.game {
+                        Some(g) => (
+                            g.hits(),
+                            g.total_steps(),
+                            g.resolved_steps(),
+                            g.is_all_resolved(),
+                        ),
+                        None => (0, 0, 0, false),
+                    },
                 };
 
                 let view = StatusBarView {
                     state: &self.state,
+                    mode: self.mode,
                     target_pitches: &self.piano_anim.target_pitches,
                     hits,
                     total_steps,
-                    current_step,
+                    progress_steps,
                     completed,
                     last_feedback: self.last_feedback,
                     allow_semitone_tolerance: self.allow_semitone_tolerance,
@@ -400,10 +556,10 @@ impl eframe::App for PianoTrainerApp {
                 let action = draw_status_bar(ui, &view);
 
                 match action {
-                    StatusBarAction::StartPractice => self.start_practice(ctx, now_s),
-                    StatusBarAction::StopPractice => self.stop_practice(),
+                    StatusBarAction::StartSession => self.start_session(ctx, now_s),
+                    StatusBarAction::StopSession => self.stop_session(),
                     StatusBarAction::Skip => self.skip_current_step(now_s),
-                    StatusBarAction::Restart => self.restart_practice(now_s),
+                    StatusBarAction::Restart => self.restart_session(ctx, now_s),
                     StatusBarAction::ToggleSemitoneTolerance(tol) => {
                         self.set_semitone_tolerance(tol, now_s);
                     }
@@ -418,13 +574,64 @@ impl eframe::App for PianoTrainerApp {
                     .inner_margin(egui::Margin::symmetric(14.0, 6.0)),
             )
             .show(ctx, |ui| {
-                let avail_h = ui.available_height();
-                let piano_h = (avail_h * 0.72).clamp(160.0, 290.0);
-                let top_pad = ((avail_h - piano_h) * 0.5).max(16.0);
-                ui.vertical_centered(|ui| {
-                    ui.add_space(top_pad);
-                    draw_piano(ui, &self.piano_anim, now_s, piano_h);
-                });
+                let avail = ui.available_size();
+                match self.mode {
+                    AppMode::Practice => {
+                        let piano_h = (avail.y * 0.72).clamp(160.0, 290.0);
+                        let top_pad = ((avail.y - piano_h) * 0.5).max(16.0);
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(top_pad);
+                            draw_piano(ui, &self.piano_anim, now_s, piano_h);
+                        });
+                    }
+                    AppMode::Game => {
+                        // Split central area: Top ~60% note highway, Bottom ~40% piano keyboard,
+                        // sharing the exact same horizontal width so blocks align pixel-for-pixel.
+                        let width = (avail.x - 16.0).max(520.0);
+                        let total_h = avail.y.max(260.0);
+                        let highway_h = (total_h * 0.60).max(140.0);
+                        let piano_h = (total_h - highway_h - 6.0).clamp(110.0, 240.0);
+
+                        let mut results_action = ResultsAction::None;
+
+                        ui.vertical_centered(|ui| {
+                            let (full_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(width, highway_h + piano_h),
+                                egui::Sense::hover(),
+                            );
+                            let highway_rect = egui::Rect::from_min_size(
+                                full_rect.min,
+                                egui::vec2(width, highway_h),
+                            );
+                            let piano_rect = egui::Rect::from_min_size(
+                                egui::pos2(full_rect.left(), highway_rect.bottom()),
+                                egui::vec2(width, piano_h),
+                            );
+
+                            let keys = compute_keyboard_layout(piano_rect);
+                            let is_running = self.game_zero_time_s.is_some();
+
+                            results_action = paint_highway(
+                                ui,
+                                highway_rect,
+                                &keys,
+                                self.game.as_ref(),
+                                is_running,
+                                self.look_ahead_ms,
+                            );
+
+                            paint_piano_in_rect(ui, piano_rect, &self.piano_anim, now_s);
+                        });
+
+                        match results_action {
+                            ResultsAction::PlayAgain => self.start_session(ctx, now_s),
+                            ResultsAction::SwitchToPractice => {
+                                self.switch_mode(AppMode::Practice, now_s);
+                            }
+                            ResultsAction::None => {}
+                        }
+                    }
+                }
             });
     }
 }

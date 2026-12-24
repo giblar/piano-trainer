@@ -1,21 +1,25 @@
-//! Polished dark-mode top bar and bottom status/control bar UI.
+//! Polished dark-mode top bar (with Practice/Game mode toggle) and bottom status bar UI.
 
-use egui::{Align, Button, Color32, FontFamily, FontId, Layout, ProgressBar, RichText, Rounding, Stroke, Ui, Vec2};
+use egui::{
+    Align, Button, Color32, FontFamily, FontId, Layout, ProgressBar, RichText, Rounding, Stroke,
+    Ui, Vec2,
+};
 
-use crate::types::{midi_to_note_name, AppState};
+use crate::types::{midi_to_note_name, AppMode, AppState};
 use crate::ui::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopBarAction {
     None,
     LoadFile,
+    SelectMode(AppMode),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusBarAction {
     None,
-    StartPractice,
-    StopPractice,
+    StartSession,
+    StopSession,
     Skip,
     Restart,
     ToggleSemitoneTolerance(bool),
@@ -88,10 +92,32 @@ fn secondary_button(label: &str) -> Button<'_> {
         .min_size(Vec2::new(72.0, 32.0))
 }
 
-/// Draw top bar: app title, Load Audio button (primary), file metadata, and status/progress.
+fn mode_tab_button(label: &str, selected: bool) -> Button<'_> {
+    if selected {
+        Button::new(
+            RichText::new(label)
+                .color(theme::TEXT_ON_ACCENT)
+                .strong()
+                .size(12.5),
+        )
+        .fill(theme::ACCENT)
+        .stroke(Stroke::NONE)
+        .rounding(Rounding::same(6.0))
+        .min_size(Vec2::new(74.0, 26.0))
+    } else {
+        Button::new(RichText::new(label).color(theme::TEXT_MUTED).size(12.5))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .rounding(Rounding::same(6.0))
+            .min_size(Vec2::new(74.0, 26.0))
+    }
+}
+
+/// Draw top bar: app title, Practice/Game mode toggle, Load Audio button, file metadata, status/progress.
 pub fn draw_top_bar(
     ui: &mut Ui,
     state: &AppState,
+    mode: AppMode,
     file_name: Option<&str>,
     duration_secs: Option<f32>,
     transcription_progress: f32,
@@ -109,13 +135,41 @@ pub fn draw_top_bar(
                     .color(theme::TEXT),
             );
 
-            ui.add_space(12.0);
+            ui.add_space(10.0);
+
+            // Practice vs Game segmented mode toggle
+            egui::Frame::none()
+                .fill(theme::SURFACE)
+                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(egui::Margin::same(3.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if ui
+                            .add(mode_tab_button("Practice", mode == AppMode::Practice))
+                            .clicked()
+                            && mode != AppMode::Practice
+                        {
+                            action = TopBarAction::SelectMode(AppMode::Practice);
+                        }
+                        if ui
+                            .add(mode_tab_button("Game", mode == AppMode::Game))
+                            .clicked()
+                            && mode != AppMode::Game
+                        {
+                            action = TopBarAction::SelectMode(AppMode::Game);
+                        }
+                    });
+                });
+
+            ui.add_space(10.0);
 
             if ui.add_enabled(!busy, primary_button("Load Audio")).clicked() {
                 action = TopBarAction::LoadFile;
             }
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
 
             match (file_name, duration_secs) {
                 (Some(name), Some(dur)) => {
@@ -149,7 +203,7 @@ pub fn draw_top_bar(
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                draw_status_pill(ui, state, transcription_progress, note_count);
+                draw_status_pill(ui, state, mode, transcription_progress, note_count);
             });
         });
 
@@ -188,7 +242,13 @@ pub fn draw_top_bar(
     action
 }
 
-fn draw_status_pill(ui: &mut Ui, state: &AppState, transcription_progress: f32, note_count: usize) {
+fn draw_status_pill(
+    ui: &mut Ui,
+    state: &AppState,
+    mode: AppMode,
+    transcription_progress: f32,
+    note_count: usize,
+) {
     let (label, color) = match state {
         AppState::Idle => ("Idle".to_string(), theme::TEXT_MUTED),
         AppState::LoadingAudio => ("Decoding audio...".to_string(), theme::ACCENT),
@@ -197,12 +257,20 @@ fn draw_status_pill(ui: &mut Ui, state: &AppState, transcription_progress: f32, 
             (format!("Transcribing {pct}%"), theme::ACCENT)
         }
         AppState::ReadyToPractice => (format!("Ready · {note_count} notes"), theme::SUCCESS),
-        AppState::Practicing => ("Listening".to_string(), theme::ACCENT),
+        AppState::Practicing => match mode {
+            AppMode::Practice => ("Listening".to_string(), theme::ACCENT),
+            AppMode::Game => ("Playing".to_string(), theme::SUCCESS),
+        },
         AppState::Error(_) => ("Error".to_string(), theme::ERROR),
     };
 
     egui::Frame::none()
-        .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26))
+        .fill(Color32::from_rgba_unmultiplied(
+            color.r(),
+            color.g(),
+            color.b(),
+            26,
+        ))
         .stroke(Stroke::new(
             1.0_f32,
             Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 120),
@@ -222,25 +290,26 @@ fn draw_status_pill(ui: &mut Ui, state: &AppState, transcription_progress: f32, 
 /// Information passed to the bottom status bar.
 pub struct StatusBarView<'a> {
     pub state: &'a AppState,
+    pub mode: AppMode,
     pub target_pitches: &'a [u8],
     pub hits: usize,
     pub total_steps: usize,
-    pub current_step: usize,
+    pub progress_steps: usize,
     pub completed: bool,
     pub last_feedback: Option<LastFeedback>,
     pub allow_semitone_tolerance: bool,
     pub score_scale: f32,
 }
 
-/// Draw bottom status bar: large target note, animated score, practice buttons, feedback, progress.
+/// Draw bottom status bar: large target note, animated score, transport controls, feedback, progress.
 pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction {
     let mut action = StatusBarAction::None;
 
-    let can_practice = matches!(
+    let can_start = matches!(
         view.state,
         AppState::ReadyToPractice | AppState::Practicing | AppState::Error(_)
     ) && view.total_steps > 0;
-    let is_practicing = matches!(view.state, AppState::Practicing);
+    let is_active = matches!(view.state, AppState::Practicing);
 
     theme::panel_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -300,31 +369,37 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
             ui.separator();
             ui.add_space(14.0);
 
-            // Practice transport controls
+            // Mode-aware transport controls
             ui.vertical(|ui| {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if is_practicing {
+                    if is_active {
                         if ui.add(danger_button("Stop")).clicked() {
-                            action = StatusBarAction::StopPractice;
+                            action = StatusBarAction::StopSession;
                         }
-                        if ui
-                            .add_enabled(!view.completed, secondary_button("Skip"))
-                            .clicked()
-                        {
-                            action = StatusBarAction::Skip;
+                        if view.mode == AppMode::Practice {
+                            if ui
+                                .add_enabled(!view.completed, secondary_button("Skip"))
+                                .clicked()
+                            {
+                                action = StatusBarAction::Skip;
+                            }
                         }
                         if ui.add(secondary_button("Restart")).clicked() {
                             action = StatusBarAction::Restart;
                         }
                     } else {
+                        let start_label = match view.mode {
+                            AppMode::Practice => "Start Practice",
+                            AppMode::Game => "Start Game",
+                        };
                         if ui
-                            .add_enabled(can_practice, primary_button("Start Practice"))
+                            .add_enabled(can_start, primary_button(start_label))
                             .clicked()
                         {
-                            action = StatusBarAction::StartPractice;
+                            action = StatusBarAction::StartSession;
                         }
-                        if view.total_steps > 0 && (view.current_step > 0 || view.hits > 0) {
+                        if view.total_steps > 0 && (view.progress_steps > 0 || view.hits > 0) {
                             if ui.add(secondary_button("Restart")).clicked() {
                                 action = StatusBarAction::Restart;
                             }
@@ -345,7 +420,7 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
                 });
             });
 
-            // Right-aligned feedback + progress
+            // Right-aligned feedback + progress bar
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
@@ -377,8 +452,8 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
 
                     if view.total_steps > 0 {
                         ui.add_space(4.0);
-                        let progress =
-                            (view.current_step as f32 / view.total_steps as f32).clamp(0.0, 1.0);
+                        let progress = (view.progress_steps as f32 / view.total_steps as f32)
+                            .clamp(0.0, 1.0);
                         ui.add(
                             ProgressBar::new(progress)
                                 .fill(theme::ACCENT)
@@ -387,7 +462,7 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
                                 .rounding(Rounding::same(5.0))
                                 .text(format!(
                                     "{} / {}",
-                                    view.current_step.min(view.total_steps),
+                                    view.progress_steps.min(view.total_steps),
                                     view.total_steps
                                 )),
                         );

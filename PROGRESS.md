@@ -48,10 +48,10 @@
 - [x] Time-based animations in `ui/anim.rs` (150ms target fade, pressed state, green glow + `✓ +1` popup, red 200ms shake, missed flash)
 
 ## Phase 9: Game Mode
-- [ ] Shared comparison helpers extracted for both Practice and Game modes
-- [ ] Practice vs Game mode toggle in top bar
-- [ ] Falling notes highway (`ui/highway.rs`, 60% highway / 40% piano split, hit line, key-aligned blocks)
-- [ ] Time-based scrolling (3000ms look-ahead, duration-scaled height, hand/octave colors, active glow)
-- [ ] Game clock & hit/wrong/miss loop (hit sparkle, wrong red shake, missed fade-out)
-- [ ] End-of-game results screen (score, accuracy %, Play Again button)
-- [ ] Unit tests for highway timing math and game hit/miss decision logic
+- [x] Shared comparison helpers extracted for both Practice and Game modes
+- [x] Practice vs Game mode toggle in top bar
+- [x] Falling notes highway (`ui/highway.rs`, 60% highway / 40% piano split, hit line, key-aligned blocks)
+- [x] Time-based scrolling (3000ms look-ahead, duration-scaled height, hand/octave colors, active glow)
+- [x] Game clock & hit/wrong/miss loop (hit sparkle, wrong red shake, missed fade-out)
+- [x] End-of-game results screen (score, accuracy %, Play Again button)
+- [x] Unit tests for highway timing math and game hit/miss decision logic

@@ -1,8 +1,8 @@
-//! Note comparison engine and wait-for-user practice progression.
+//! Shared note-matching primitives and wait-for-user practice comparison engine.
 
 use crate::types::{DetectedNote, NoteEvent, NoteStatus, PracticeNote};
 
-/// Configuration for the note comparison engine.
+/// Configuration shared by both Practice (wait-for-user) and Game (falling notes) modes.
 #[derive(Debug, Clone)]
 pub struct ComparatorConfig {
     /// Allowed timing tolerance around a target onset in milliseconds (default ±150ms).
@@ -29,7 +29,38 @@ impl Default for ComparatorConfig {
     }
 }
 
-/// One step in the practice sequence: either a single note or a simultaneous chord.
+/// Shared pure pitch-matching check used by both Practice and Game modes.
+pub fn pitch_matches(detected_pitch: u8, target_pitch: u8, tolerance_semitones: u8) -> bool {
+    detected_pitch.abs_diff(target_pitch) <= tolerance_semitones
+}
+
+/// Shared pure timing-window check: true when `song_time_ms` is within `±tolerance_ms`
+/// of `target_start_ms`.
+pub fn is_within_timing_window(song_time_ms: i64, target_start_ms: i64, tolerance_ms: u64) -> bool {
+    song_time_ms.abs_diff(target_start_ms) <= tolerance_ms
+}
+
+/// True once `song_time_ms` has passed beyond `target_start_ms + tolerance_ms`.
+pub fn is_past_miss_window(song_time_ms: i64, target_start_ms: i64, tolerance_ms: u64) -> bool {
+    song_time_ms > target_start_ms.saturating_add(tolerance_ms as i64)
+}
+
+/// True when `detected_pitch` is still within the post-hit ringing cooldown of `last_hit`.
+pub fn is_in_cooldown(
+    last_event: Option<(u8, u64)>,
+    detected_pitch: u8,
+    timestamp_ms: u64,
+    cooldown_ms: u64,
+) -> bool {
+    match last_event {
+        Some((prev_pitch, prev_ms)) => {
+            detected_pitch == prev_pitch && timestamp_ms.saturating_sub(prev_ms) < cooldown_ms
+        }
+        None => false,
+    }
+}
+
+/// One step in the practice/game sequence: either a single note or a simultaneous chord.
 #[derive(Debug, Clone)]
 pub struct PracticeStep {
     pub notes: Vec<PracticeNote>,
@@ -57,6 +88,26 @@ impl PracticeStep {
             .map(|n| n.target.start_time_ms)
             .min()
             .unwrap_or(0)
+    }
+
+    /// Aggregate status of this step (derived from its notes).
+    pub fn status(&self) -> NoteStatus {
+        if self.notes.iter().all(|n| n.status == NoteStatus::Hit) {
+            NoteStatus::Hit
+        } else if self.notes.iter().all(|n| n.status == NoteStatus::Missed) {
+            NoteStatus::Missed
+        } else if self.notes.iter().any(|n| n.status == NoteStatus::WrongPitch) {
+            NoteStatus::WrongPitch
+        } else {
+            NoteStatus::Pending
+        }
+    }
+
+    /// Set the status of all notes in this step.
+    pub fn set_status(&mut self, status: NoteStatus) {
+        for pn in &mut self.notes {
+            pn.status = status.clone();
+        }
     }
 }
 
@@ -154,41 +205,41 @@ impl NoteComparator {
 
     /// Check if `detected_pitch` matches `target_pitch` within configured semitone tolerance.
     pub fn pitch_matches(&self, detected_pitch: u8, target_pitch: u8) -> bool {
-        detected_pitch.abs_diff(target_pitch) <= self.config.pitch_tolerance_semitones
+        pitch_matches(
+            detected_pitch,
+            target_pitch,
+            self.config.pitch_tolerance_semitones,
+        )
     }
 
     /// Check if `timestamp_ms` falls within `±timing_tolerance_ms` of `target_start_ms`.
     #[allow(dead_code)]
     pub fn is_within_timing_window(&self, timestamp_ms: u64, target_start_ms: u64) -> bool {
-        timestamp_ms.abs_diff(target_start_ms) <= self.config.timing_tolerance_ms
+        is_within_timing_window(
+            timestamp_ms as i64,
+            target_start_ms as i64,
+            self.config.timing_tolerance_ms,
+        )
     }
 
     /// Evaluate a [`DetectedNote`] in **wait-for-user mode**.
-    ///
-    /// - If the pitch matches the current step's required pitch (within semitone tolerance),
-    ///   marks the step as [`NoteStatus::Hit`], increments score, and advances.
-    /// - Otherwise marks the active step's pending notes as [`NoteStatus::WrongPitch`]
-    ///   (keeping it active so the user can retry) and returns [`ComparisonOutcome::WrongPitch`].
     pub fn process_detected(&mut self, detected: &DetectedNote) -> ComparisonOutcome {
         let Some(expected_pitch) = self.current_step().and_then(PracticeStep::required_pitch) else {
             return ComparisonOutcome::Ignored;
         };
 
-        // Ignore the still-ringing tail of the just-hit piano note so it neither
-        // falsely triggers a wrong pitch on the next step nor double-hits repeated notes.
-        if let Some((hit_pitch, hit_ms)) = self.last_hit {
-            if detected.pitch == hit_pitch
-                && detected.timestamp_ms.saturating_sub(hit_ms) < self.config.post_hit_cooldown_ms
-            {
-                return ComparisonOutcome::Ignored;
-            }
+        if is_in_cooldown(
+            self.last_hit,
+            detected.pitch,
+            detected.timestamp_ms,
+            self.config.post_hit_cooldown_ms,
+        ) {
+            return ComparisonOutcome::Ignored;
         }
 
         if self.pitch_matches(detected.pitch, expected_pitch) {
             if let Some(step) = self.steps.get_mut(self.current_step) {
-                for pn in &mut step.notes {
-                    pn.status = NoteStatus::Hit;
-                }
+                step.set_status(NoteStatus::Hit);
             }
             self.hits += 1;
             self.current_step += 1;
@@ -200,13 +251,13 @@ impl NoteComparator {
             };
         }
 
-        // Debounce repeated identical wrong-pitch frames from a sustained wrong key.
-        if let Some((wrong_pitch, wrong_ms)) = self.last_wrong {
-            if detected.pitch == wrong_pitch
-                && detected.timestamp_ms.saturating_sub(wrong_ms) < self.config.wrong_debounce_ms
-            {
-                return ComparisonOutcome::Ignored;
-            }
+        if is_in_cooldown(
+            self.last_wrong,
+            detected.pitch,
+            detected.timestamp_ms,
+            self.config.wrong_debounce_ms,
+        ) {
+            return ComparisonOutcome::Ignored;
         }
 
         if let Some(step) = self.steps.get_mut(self.current_step) {
@@ -241,9 +292,7 @@ impl NoteComparator {
         let Some(step) = self.steps.get_mut(self.current_step) else {
             return false;
         };
-        for pn in &mut step.notes {
-            pn.status = NoteStatus::Missed;
-        }
+        step.set_status(NoteStatus::Missed);
         self.current_step += 1;
         self.last_wrong = None;
         true
@@ -252,9 +301,7 @@ impl NoteComparator {
     /// Reset all practice progress and score back to the first note.
     pub fn reset(&mut self) {
         for step in &mut self.steps {
-            for pn in &mut step.notes {
-                pn.status = NoteStatus::Pending;
-            }
+            step.set_status(NoteStatus::Pending);
         }
         self.current_step = 0;
         self.hits = 0;
@@ -327,7 +374,6 @@ mod tests {
         assert_eq!(cmp.current_target_pitches(), vec![60]);
         assert_eq!(cmp.hits(), 0);
 
-        // Wrong pitch keeps step active
         let res = cmp.process_detected(&detected(61, 100));
         assert_eq!(
             res,
@@ -339,7 +385,6 @@ mod tests {
         assert_eq!(cmp.current_step_index(), 0);
         assert_eq!(cmp.steps()[0].notes[0].status, NoteStatus::WrongPitch);
 
-        // Correct pitch marks Hit and advances
         let res = cmp.process_detected(&detected(60, 200));
         assert_eq!(
             res,
@@ -352,28 +397,23 @@ mod tests {
         assert_eq!(cmp.current_step_index(), 1);
         assert_eq!(cmp.steps()[0].notes[0].status, NoteStatus::Hit);
 
-        // Still-ringing C4 within cooldown is ignored rather than flashing wrong
         let res = cmp.process_detected(&detected(60, 250));
         assert_eq!(res, ComparisonOutcome::Ignored);
 
-        // Skip second note -> Missed
         assert!(cmp.skip());
         assert_eq!(cmp.steps()[1].notes[0].status, NoteStatus::Missed);
         assert_eq!(cmp.current_step_index(), 2);
 
-        // Hit third note -> Completed
         let res = cmp.process_detected(&detected(64, 1000));
         assert!(matches!(res, ComparisonOutcome::Hit { .. }));
         assert!(cmp.is_completed());
         assert_eq!(cmp.hits(), 2);
 
-        // Further detections after completion are ignored
         assert_eq!(
             cmp.process_detected(&detected(64, 2000)),
             ComparisonOutcome::Ignored
         );
 
-        // Reset restores initial state
         cmp.reset();
         assert!(!cmp.is_completed());
         assert_eq!(cmp.current_step_index(), 0);
@@ -386,7 +426,6 @@ mod tests {
 
     #[test]
     fn chord_groups_simultaneous_notes_and_requires_highest_note() {
-        // C major chord within 50ms + next melody note
         let notes = vec![
             note(60, 100),
             note(64, 115),
@@ -399,7 +438,6 @@ mod tests {
         assert_eq!(cmp.total_notes(), 4);
         assert_eq!(cmp.current_target_pitches(), vec![60, 64, 67]);
 
-        // Playing root (60) does not satisfy highest-note rule (67)
         let res = cmp.process_detected(&detected(60, 120));
         assert_eq!(
             res,
@@ -409,7 +447,6 @@ mod tests {
             }
         );
 
-        // Playing highest note (67) hits the entire chord step and advances
         let res = cmp.process_detected(&detected(67, 250));
         assert_eq!(
             res,
@@ -431,7 +468,6 @@ mod tests {
         };
         let mut cmp = NoteComparator::new(vec![note(60, 500)], cfg);
 
-        // Outside ±150ms timing window -> ignored in timed mode
         assert!(!cmp.is_within_timing_window(300, 500));
         assert!(cmp.is_within_timing_window(350, 500));
         assert!(cmp.is_within_timing_window(650, 500));
@@ -442,7 +478,6 @@ mod tests {
             ComparisonOutcome::Ignored
         );
 
-        // Within ±150ms and within ±1 semitone -> Hit!
         let res = cmp.process_detected_timed(&detected(61, 600));
         assert_eq!(
             res,
@@ -462,14 +497,12 @@ mod tests {
             cmp.process_detected(&detected(60, 100)),
             ComparisonOutcome::Hit { .. }
         ));
-        // Still ringing 50ms later -> ignored
         assert_eq!(
             cmp.process_detected(&detected(60, 150)),
             ComparisonOutcome::Ignored
         );
         assert_eq!(cmp.current_step_index(), 1);
 
-        // Played again after cooldown -> hits second C4
         assert!(matches!(
             cmp.process_detected(&detected(60, 400)),
             ComparisonOutcome::Hit { .. }

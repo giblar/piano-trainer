@@ -1,16 +1,15 @@
 # TODO
 
-## Completed: Phase 8 — UI Polish
-- [x] Add dark palette & theme module (`src/ui/theme.rs`) and bundle Inter + JetBrains Mono (`assets/fonts/`)
-- [x] Build time-based animation helpers (`src/ui/anim.rs`: `shake_offset_x`, `flash_intensity`, `pop_scale`, `lerp_color`, `PianoAnimState`)
-- [x] Overhaul 88-key piano keyboard (`src/ui/piano.rs`) with realistic shadows, 60% black keys, smooth 150ms highlight transitions, pressed state, glow + `✓ +1` popup, shake, and missed flash
-- [x] Overhaul top bar & bottom bar (`src/ui/status.rs`) with generous spacing, rounded frames, large target readout, animated score pop, and proper transcription progress bar
-- [x] Verify `cargo build` and `cargo test` (30 tests passing, zero warnings)
+## Completed: Phase 9 — Falling Notes Game Mode
+- [x] Extract shared comparison helpers (`pitch_matches`, `is_within_timing_window`, `is_past_miss_window`, `is_in_cooldown`) in `src/engine/comparator.rs`
+- [x] Implement pure `GameEngine` state machine (`src/engine/game.rs`) with 2000ms lead-in, ±150ms hit window, wrong-pitch wait-until-timeout recovery, miss expiration, accuracy %, and reset
+- [x] Add `AppMode` (`Practice` vs `Game`) segmented toggle in top bar (`src/ui/status.rs`)
+- [x] Implement falling notes highway (`src/ui/highway.rs`) with 60/40 vertical split, pixel-exact piano key alignment, 3000ms look-ahead, duration-scaled rounded blocks, hand color scheme, active glow, hit shrink + sparkle ring, wrong red shake, missed fade-out, and end-of-game Results card
+- [x] Wire Game Mode clock, mic event loop, Play Again, and mode switching in `src/app.rs`
+- [x] Add unit tests for highway timing math and game hit/wrong/miss decision logic (36 total tests passing, zero warnings)
 
-## Current Sprint: Phase 9 — Falling Notes Game Mode
-- [ ] Extract shared pitch-matching & timing-window helpers in `src/engine/comparator.rs` and implement pure `GameEngine` state machine (no egui dependency)
-- [ ] Add `AppMode` (`Practice` vs `Game`) toggle in top bar (`src/ui/status.rs`)
-- [ ] Implement `src/ui/highway.rs` (60% highway / 40% keyboard split, subtle hit line, key-aligned semi-transparent rounded blocks, active glow, hit sparkle/shrink, wrong shake, missed fade-out)
-- [ ] Wire Game Mode clock, lead-in countdown, mic evaluation loop, and end-of-game Results overlay (score, accuracy %, Play Again) in `src/app.rs`
-- [ ] Add unit tests for highway timing math (`block_vertical_bounds`) and pure game hit/wrong/miss decision logic
-- [ ] Update `PROGRESS.md`, `TODO.md`, `DECISIONS.md`, and `KNOWN_ISSUES.md`
+## Post-MVP Backlog (Future)
+- [ ] Configurable look-ahead speed slider (e.g. 1500ms–5000ms) and tempo scaling in Game Mode
+- [ ] Optional transcription JSON cache on disk (`serde_json`) to skip re-transcribing the same audio file
+- [ ] Interactive microphone gain / RMS threshold calibration slider
+- [ ] Polyphonic microphone pitch detection

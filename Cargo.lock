@@ -2960,6 +2960,7 @@ dependencies = [
  "cpal",
  "eframe",
  "egui",
+ "futures-executor",
  "pitch-detection",
  "pulseaudio",
  "rfd",

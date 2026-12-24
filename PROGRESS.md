@@ -25,9 +25,9 @@
 - [x] Status bar with target note and score
 
 ## Phase 5: Microphone + Pitch Detection
-- [ ] Audio input capture working (PulseAudio on Linux / cpal)
-- [ ] Monophonic pitch detector implemented
-- [ ] DetectedNote events emitted with confidence threshold
+- [x] Audio input capture working (PulseAudio on Linux / cpal)
+- [x] Monophonic pitch detector implemented
+- [x] DetectedNote events emitted with confidence threshold
 
 ## Phase 6: Comparison Engine
 - [ ] Note matching logic with tolerance window

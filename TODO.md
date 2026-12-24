@@ -1,15 +1,17 @@
 # TODO
 
-## Completed: Phase 4 — Piano UI
-- [x] Implement 88-key virtual piano keyboard (A0–C8) in `src/ui/piano.rs` with accurate white/black key geometry
-- [x] Support target highlights (blue), correct flash (green, 300ms), and wrong-pitch flash (red, 300ms), including simultaneous chords
-- [x] Implement top bar (Load Audio File via `rfd`, WAV/MP3/FLAC filter, file name & duration, transcription progress bar) and bottom status bar in `src/ui/status.rs`
-- [x] Wire Load -> Transcribe -> Display keyboard flow into `src/app.rs`
-- [x] Add unit tests for keyboard geometry, flash expiration, and status formatting
+## Completed: Phase 5 — Microphone + Pitch Detection
+- [x] Implement real-time monophonic pitch detector (`McLeodDetector`) in `src/pitch/detector.rs`
+- [x] Emit `DetectedNote { pitch, timestamp_ms, confidence }` with 0.7 confidence threshold and piano-range filtering (21–108)
+- [x] Implement low-latency microphone capture in `src/audio/mic.rs` (pure-Rust native PulseAudio/PipeWire-Pulse client on Linux + `cpal` on non-Linux / `--features cpal-alsa`) with dedicated pitch-detection worker thread
+- [x] Gracefully handle missing/unavailable microphone without crashing
+- [x] Add unit tests for pitch detection and microphone session lifecycle
 
-## Current Sprint: Phase 5 — Microphone + Pitch Detection
-- [ ] Implement real-time monophonic pitch detector (`McLeodDetector` from `pitch-detection`) in `src/pitch/detector.rs`
-- [ ] Emit `DetectedNote { pitch, timestamp_ms, confidence }` with configurable confidence threshold (default 0.7) and piano range filtering (MIDI 21–108)
-- [ ] Implement low-latency microphone capture in `src/audio/mic.rs` (pure-Rust native PulseAudio/PipeWire protocol on Linux + `cpal` on non-Linux / `--features cpal-alsa`)
-- [ ] Gracefully handle missing/unavailable microphone without crashing (return clear error)
-- [ ] Add unit tests for pitch detector (C4, A4, E3, silence/noise rejection, streaming chunk accumulation)
+## Current Sprint: Phase 6 — Comparison Engine
+- [ ] Implement `NoteComparator` in `src/engine/comparator.rs`
+- [ ] Group simultaneous transcribed notes (within onset window) into practice steps (single notes & chords)
+- [ ] Implement pitch matching (exact MIDI default, configurable `±1` semitone) and timing tolerance window (`±150ms`)
+- [ ] Track per-note status (`Pending`, `Hit`, `Missed`, `WrongPitch`) and running score (`hits / total`)
+- [ ] Implement wait-for-user progression: highlight all chord keys, require highest note to hit & advance, plus `skip()` and `reset()`
+- [ ] Debounce repeated identical wrong-pitch detections so continuous mic frames don't spam wrong feedback
+- [ ] Write thorough unit tests for single notes, chords, tolerance window, skip, restart, and pitch tolerance

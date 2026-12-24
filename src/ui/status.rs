@@ -1,8 +1,9 @@
-//! Top toolbar and bottom practice status bar UI.
+//! Polished dark-mode top bar and bottom status/control bar UI.
 
-use egui::{Color32, ProgressBar, RichText, Ui};
+use egui::{Align, Button, Color32, FontFamily, FontId, Layout, ProgressBar, RichText, Rounding, Stroke, Ui, Vec2};
 
 use crate::types::{midi_to_note_name, AppState};
+use crate::ui::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopBarAction {
@@ -43,17 +44,51 @@ pub fn format_duration(duration_secs: f32) -> String {
 /// Format a list of active target pitches (single note or chord).
 pub fn format_target_notes(pitches: &[u8]) -> String {
     if pitches.is_empty() {
-        return "-".to_string();
+        return "—".to_string();
     }
     if pitches.len() == 1 {
         return midi_to_note_name(pitches[0]);
     }
     let names: Vec<String> = pitches.iter().map(|&p| midi_to_note_name(p)).collect();
     let highest = *pitches.iter().max().unwrap();
-    format!("{} (play {})", names.join(" + "), midi_to_note_name(highest))
+    format!("{} ({})", names.join(" + "), midi_to_note_name(highest))
 }
 
-/// Draw top file-selection & transcription progress section.
+fn primary_button(label: &str) -> Button<'_> {
+    Button::new(
+        RichText::new(label)
+            .color(theme::TEXT_ON_ACCENT)
+            .strong()
+            .size(13.5),
+    )
+    .fill(theme::ACCENT)
+    .stroke(Stroke::new(1.0_f32, theme::ACCENT_HOVER))
+    .rounding(Rounding::same(theme::BUTTON_ROUNDING))
+    .min_size(Vec2::new(106.0, 32.0))
+}
+
+fn danger_button(label: &str) -> Button<'_> {
+    Button::new(
+        RichText::new(label)
+            .color(theme::TEXT_ON_ACCENT)
+            .strong()
+            .size(13.5),
+    )
+    .fill(theme::ERROR)
+    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xff, 0x99, 0xac)))
+    .rounding(Rounding::same(theme::BUTTON_ROUNDING))
+    .min_size(Vec2::new(92.0, 32.0))
+}
+
+fn secondary_button(label: &str) -> Button<'_> {
+    Button::new(RichText::new(label).color(theme::TEXT).size(13.0))
+        .fill(theme::SURFACE)
+        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+        .rounding(Rounding::same(theme::BUTTON_ROUNDING))
+        .min_size(Vec2::new(72.0, 32.0))
+}
+
+/// Draw top bar: app title, Load Audio button (primary), file metadata, and status/progress.
 pub fn draw_top_bar(
     ui: &mut Ui,
     state: &AppState,
@@ -65,77 +100,123 @@ pub fn draw_top_bar(
     let mut action = TopBarAction::None;
     let busy = matches!(state, AppState::LoadingAudio | AppState::Transcribing);
 
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(!busy, egui::Button::new("Load Audio File"))
-            .clicked()
-        {
-            action = TopBarAction::LoadFile;
-        }
+    theme::panel_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Piano Trainer")
+                    .strong()
+                    .size(18.0)
+                    .color(theme::TEXT),
+            );
 
-        ui.separator();
+            ui.add_space(12.0);
 
-        match (file_name, duration_secs) {
-            (Some(name), Some(dur)) => {
-                ui.label(format!("File: {name} ({})", format_duration(dur)));
+            if ui.add_enabled(!busy, primary_button("Load Audio")).clicked() {
+                action = TopBarAction::LoadFile;
             }
-            (Some(name), None) => {
-                ui.label(format!("File: {name}"));
+
+            ui.add_space(8.0);
+
+            match (file_name, duration_secs) {
+                (Some(name), Some(dur)) => {
+                    egui::Frame::none()
+                        .fill(theme::SURFACE)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(name).color(theme::TEXT).size(13.0));
+                                ui.label(RichText::new("·").color(theme::TEXT_MUTED));
+                                ui.label(
+                                    RichText::new(format_duration(dur))
+                                        .font(FontId::new(12.5, FontFamily::Monospace))
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            });
+                        });
+                }
+                (Some(name), None) => {
+                    ui.label(RichText::new(name).color(theme::TEXT).size(13.0));
+                }
+                _ => {
+                    ui.label(
+                        RichText::new("WAV, MP3, or FLAC — local & offline")
+                            .color(theme::TEXT_MUTED)
+                            .size(12.5),
+                    );
+                }
             }
-            _ => {
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                draw_status_pill(ui, state, transcription_progress, note_count);
+            });
+        });
+
+        if matches!(state, AppState::Transcribing) {
+            ui.add_space(8.0);
+            let frac = transcription_progress.clamp(0.0, 1.0);
+            let pct = (frac * 100.0).round() as u32;
+            ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("No file loaded (supports WAV, MP3, FLAC)")
-                        .color(Color32::GRAY),
+                    RichText::new(format!("Transcribing audio... {pct}%"))
+                        .color(theme::ACCENT)
+                        .size(12.5),
                 );
-            }
+                ui.add_space(8.0);
+                ui.add(
+                    ProgressBar::new(frac)
+                        .fill(theme::ACCENT)
+                        .desired_height(10.0)
+                        .rounding(Rounding::same(5.0))
+                        .animate(true),
+                );
+            });
+        } else if let AppState::Error(msg) = state {
+            ui.add_space(8.0);
+            egui::Frame::none()
+                .fill(Color32::from_rgba_unmultiplied(0xf7, 0x76, 0x8e, 28))
+                .stroke(Stroke::new(1.0_f32, theme::ERROR))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(msg).color(theme::ERROR).size(12.5));
+                });
         }
     });
 
-    ui.add_space(4.0);
+    action
+}
 
-    match state {
-        AppState::Idle => {
-            ui.label("Status: Idle — load a local audio file to begin.");
-        }
-        AppState::LoadingAudio => {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Status: Decoding audio file...");
-            });
-        }
+fn draw_status_pill(ui: &mut Ui, state: &AppState, transcription_progress: f32, note_count: usize) {
+    let (label, color) = match state {
+        AppState::Idle => ("Idle".to_string(), theme::TEXT_MUTED),
+        AppState::LoadingAudio => ("Decoding audio...".to_string(), theme::ACCENT),
         AppState::Transcribing => {
             let pct = (transcription_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
-            ui.horizontal(|ui| {
-                ui.label(format!("Status: Transcribing... {pct}%"));
-                ui.add(
-                    ProgressBar::new(transcription_progress.clamp(0.0, 1.0))
-                        .desired_width(260.0)
-                        .show_percentage(),
-                );
-            });
+            (format!("Transcribing {pct}%"), theme::ACCENT)
         }
-        AppState::ReadyToPractice => {
-            ui.label(
-                RichText::new(format!(
-                    "Status: Ready to practice ({note_count} transcribed notes)."
-                ))
-                .color(Color32::from_rgb(74, 222, 128)),
-            );
-        }
-        AppState::Practicing => {
-            ui.label(
-                RichText::new("Status: Practicing — microphone active, listening...")
-                    .color(Color32::from_rgb(96, 165, 250)),
-            );
-        }
-        AppState::Error(msg) => {
-            ui.label(
-                RichText::new(format!("Error: {msg}")).color(Color32::from_rgb(248, 113, 113)),
-            );
-        }
-    }
+        AppState::ReadyToPractice => (format!("Ready · {note_count} notes"), theme::SUCCESS),
+        AppState::Practicing => ("Listening".to_string(), theme::ACCENT),
+        AppState::Error(_) => ("Error".to_string(), theme::ERROR),
+    };
 
-    action
+    egui::Frame::none()
+        .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26))
+        .stroke(Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 120),
+        ))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if matches!(state, AppState::LoadingAudio | AppState::Transcribing) {
+                    ui.spinner();
+                }
+                ui.label(RichText::new(label).color(color).size(12.0).strong());
+            });
+        });
 }
 
 /// Information passed to the bottom status bar.
@@ -148,9 +229,10 @@ pub struct StatusBarView<'a> {
     pub completed: bool,
     pub last_feedback: Option<LastFeedback>,
     pub allow_semitone_tolerance: bool,
+    pub score_scale: f32,
 }
 
-/// Draw bottom status bar (target note, score, progress, practice controls, last detected note).
+/// Draw bottom status bar: large target note, animated score, practice buttons, feedback, progress.
 pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction {
     let mut action = StatusBarAction::None;
 
@@ -160,98 +242,159 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
     ) && view.total_steps > 0;
     let is_practicing = matches!(view.state, AppState::Practicing);
 
-    ui.horizontal(|ui| {
-        let target_text = if view.completed && view.total_steps > 0 {
-            "Done!".to_string()
-        } else {
-            format_target_notes(view.target_pitches)
-        };
-        ui.label(
-            RichText::new(format!("Target: {target_text}"))
-                .strong()
-                .size(16.0),
-        );
+    theme::panel_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            // Large target note readout
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("TARGET NOTE")
+                        .color(theme::TEXT_MUTED)
+                        .size(10.5)
+                        .strong(),
+                );
+                let target_text = if view.completed && view.total_steps > 0 {
+                    "Complete".to_string()
+                } else {
+                    format_target_notes(view.target_pitches)
+                };
+                let target_color = if view.completed && view.total_steps > 0 {
+                    theme::SUCCESS
+                } else {
+                    theme::ACCENT
+                };
+                ui.label(
+                    RichText::new(target_text)
+                        .font(FontId::new(24.0, FontFamily::Monospace))
+                        .color(target_color)
+                        .strong(),
+                );
+            });
 
-        ui.separator();
-
-        ui.label(
-            RichText::new(format!("Score: {}/{} correct", view.hits, view.total_steps))
-                .strong()
-                .size(16.0),
-        );
-
-        ui.separator();
-
-        if is_practicing {
-            if ui.button("Stop Practice").clicked() {
-                action = StatusBarAction::StopPractice;
-            }
-            if ui
-                .add_enabled(!view.completed, egui::Button::new("Skip"))
-                .clicked()
-            {
-                action = StatusBarAction::Skip;
-            }
-            if ui.button("Restart").clicked() {
-                action = StatusBarAction::Restart;
-            }
-        } else {
-            if ui
-                .add_enabled(can_practice, egui::Button::new("Start Practice"))
-                .clicked()
-            {
-                action = StatusBarAction::StartPractice;
-            }
-            if view.total_steps > 0 && (view.current_step > 0 || view.hits > 0) {
-                if ui.button("Restart").clicked() {
-                    action = StatusBarAction::Restart;
-                }
-            }
-        }
-
-        ui.separator();
-        let mut tol = view.allow_semitone_tolerance;
-        if ui
-            .checkbox(&mut tol, "±1 semitone")
-            .on_hover_text("Allow ±1 semitone pitch tolerance instead of exact MIDI match")
-            .changed()
-        {
-            action = StatusBarAction::ToggleSemitoneTolerance(tol);
-        }
-    });
-
-    ui.add_space(4.0);
-
-    ui.horizontal(|ui| {
-        if let Some(fb) = view.last_feedback {
-            let note_name = midi_to_note_name(fb.pitch);
-            let (tag, color) = match fb.outcome {
-                FeedbackOutcome::Correct => ("correct", Color32::from_rgb(74, 222, 128)),
-                FeedbackOutcome::Wrong => ("wrong", Color32::from_rgb(248, 113, 113)),
-            };
-            ui.label("Last detected:");
-            ui.label(
-                RichText::new(format!("{note_name} ({tag})"))
-                    .color(color)
-                    .strong(),
-            );
-        } else {
-            ui.label(RichText::new("Last detected: —").color(Color32::GRAY));
-        }
-
-        if view.total_steps > 0 {
+            ui.add_space(18.0);
             ui.separator();
-            let progress = (view.current_step as f32 / view.total_steps as f32).clamp(0.0, 1.0);
-            ui.add(
-                ProgressBar::new(progress)
-                    .desired_width(220.0)
-                    .text(format!(
-                        "Step {}/{}",
-                        view.current_step.min(view.total_steps),
-                        view.total_steps
-                    )),
-            );
-        }
+            ui.add_space(14.0);
+
+            // Animated score readout
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("SCORE")
+                        .color(theme::TEXT_MUTED)
+                        .size(10.5)
+                        .strong(),
+                );
+                let score_size = (22.0 * view.score_scale.clamp(1.0, 1.35)).min(30.0);
+                let score_color = if view.score_scale > 1.02 {
+                    theme::SUCCESS
+                } else {
+                    theme::TEXT
+                };
+                ui.label(
+                    RichText::new(format!("{}/{}", view.hits, view.total_steps))
+                        .font(FontId::new(score_size, FontFamily::Monospace))
+                        .color(score_color)
+                        .strong(),
+                );
+            });
+
+            ui.add_space(18.0);
+            ui.separator();
+            ui.add_space(14.0);
+
+            // Practice transport controls
+            ui.vertical(|ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if is_practicing {
+                        if ui.add(danger_button("Stop")).clicked() {
+                            action = StatusBarAction::StopPractice;
+                        }
+                        if ui
+                            .add_enabled(!view.completed, secondary_button("Skip"))
+                            .clicked()
+                        {
+                            action = StatusBarAction::Skip;
+                        }
+                        if ui.add(secondary_button("Restart")).clicked() {
+                            action = StatusBarAction::Restart;
+                        }
+                    } else {
+                        if ui
+                            .add_enabled(can_practice, primary_button("Start Practice"))
+                            .clicked()
+                        {
+                            action = StatusBarAction::StartPractice;
+                        }
+                        if view.total_steps > 0 && (view.current_step > 0 || view.hits > 0) {
+                            if ui.add(secondary_button("Restart")).clicked() {
+                                action = StatusBarAction::Restart;
+                            }
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    let mut tol = view.allow_semitone_tolerance;
+                    if ui
+                        .checkbox(&mut tol, "±1 semitone")
+                        .on_hover_text(
+                            "Allow ±1 semitone pitch tolerance instead of exact MIDI match",
+                        )
+                        .changed()
+                    {
+                        action = StatusBarAction::ToggleSemitoneTolerance(tol);
+                    }
+                });
+            });
+
+            // Right-aligned feedback + progress
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Last detected:")
+                                .color(theme::TEXT_MUTED)
+                                .size(12.5),
+                        );
+                        if let Some(fb) = view.last_feedback {
+                            let note_name = midi_to_note_name(fb.pitch);
+                            let (tag, color) = match fb.outcome {
+                                FeedbackOutcome::Correct => ("✓ correct", theme::SUCCESS),
+                                FeedbackOutcome::Wrong => ("× wrong", theme::ERROR),
+                            };
+                            ui.label(
+                                RichText::new(format!("{note_name}  {tag}"))
+                                    .font(FontId::new(13.0, FontFamily::Monospace))
+                                    .color(color)
+                                    .strong(),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("—")
+                                    .font(FontId::new(13.0, FontFamily::Monospace))
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                    });
+
+                    if view.total_steps > 0 {
+                        ui.add_space(4.0);
+                        let progress =
+                            (view.current_step as f32 / view.total_steps as f32).clamp(0.0, 1.0);
+                        ui.add(
+                            ProgressBar::new(progress)
+                                .fill(theme::ACCENT)
+                                .desired_width(210.0)
+                                .desired_height(14.0)
+                                .rounding(Rounding::same(5.0))
+                                .text(format!(
+                                    "{} / {}",
+                                    view.current_step.min(view.total_steps),
+                                    view.total_steps
+                                )),
+                        );
+                    }
+                });
+            });
+        });
     });
 
     action
@@ -271,8 +414,8 @@ mod tests {
 
     #[test]
     fn format_target_notes_single_and_chord() {
-        assert_eq!(format_target_notes(&[]), "-");
+        assert_eq!(format_target_notes(&[]), "—");
         assert_eq!(format_target_notes(&[60]), "C4");
-        assert_eq!(format_target_notes(&[60, 64, 67]), "C4 + E4 + G4 (play G4)");
+        assert_eq!(format_target_notes(&[60, 64, 67]), "C4 + E4 + G4 (G4)");
     }
 }

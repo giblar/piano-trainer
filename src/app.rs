@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eframe::egui;
 
@@ -11,11 +11,13 @@ use crate::engine::comparator::{ComparatorConfig, ComparisonOutcome, NoteCompara
 use crate::pitch::detector::PitchDetectorConfig;
 use crate::transcription::basic_pitch::{self, TranscriptionEvent};
 use crate::types::{AppState, AudioData, NoteEvent};
-use crate::ui::piano::{draw_piano, FlashKind, PianoHighlights};
+use crate::ui::anim::PianoAnimState;
+use crate::ui::piano::draw_piano;
 use crate::ui::status::{
     draw_status_bar, draw_top_bar, FeedbackOutcome, LastFeedback, StatusBarAction, StatusBarView,
     TopBarAction,
 };
+use crate::ui::theme;
 
 enum LoadEvent {
     Loaded(AudioData),
@@ -31,7 +33,7 @@ pub struct PianoTrainerApp {
     comparator: Option<NoteComparator>,
     allow_semitone_tolerance: bool,
     last_feedback: Option<LastFeedback>,
-    highlights: PianoHighlights,
+    piano_anim: PianoAnimState,
     load_rx: Option<mpsc::Receiver<LoadEvent>>,
     transcription_rx: Option<mpsc::Receiver<TranscriptionEvent>>,
     mic_session: Option<MicSession>,
@@ -49,7 +51,7 @@ impl Default for PianoTrainerApp {
             comparator: None,
             allow_semitone_tolerance: false,
             last_feedback: None,
-            highlights: PianoHighlights::default(),
+            piano_anim: PianoAnimState::default(),
             load_rx: None,
             transcription_rx: None,
             mic_session: None,
@@ -59,7 +61,8 @@ impl Default for PianoTrainerApp {
 }
 
 impl PianoTrainerApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply_theme(&cc.egui_ctx);
         Self::default()
     }
 
@@ -90,7 +93,7 @@ impl PianoTrainerApp {
         self.raw_notes.clear();
         self.comparator = None;
         self.last_feedback = None;
-        self.highlights.clear();
+        self.piano_anim.clear();
         self.transcription_rx = None;
         self.state = AppState::LoadingAudio;
 
@@ -111,7 +114,7 @@ impl PianoTrainerApp {
         self.load_rx = Some(rx);
     }
 
-    fn start_practice(&mut self, ctx: &egui::Context) {
+    fn start_practice(&mut self, ctx: &egui::Context, now_s: f64) {
         if let Some(cmp) = &mut self.comparator {
             if cmp.is_completed() {
                 cmp.reset();
@@ -130,7 +133,7 @@ impl PianoTrainerApp {
                 self.mic_session = Some(session);
                 self.mic_rx = Some(rx);
                 self.state = AppState::Practicing;
-                self.sync_target_highlight();
+                self.sync_target_highlight(now_s);
             }
             Err(err) => {
                 self.state = AppState::Error(err.to_string());
@@ -152,29 +155,39 @@ impl PianoTrainerApp {
         }
     }
 
-    fn restart_practice(&mut self) {
+    fn restart_practice(&mut self, now_s: f64) {
         if let Some(cmp) = &mut self.comparator {
             cmp.reset();
         }
         self.last_feedback = None;
-        self.highlights.flashes.clear();
-        self.sync_target_highlight();
+        self.piano_anim.clear();
+        self.sync_target_highlight(now_s);
     }
 
-    fn skip_current_step(&mut self) {
+    fn skip_current_step(&mut self, now_s: f64) {
+        let missed_pitches = self
+            .comparator
+            .as_ref()
+            .map(NoteComparator::current_target_pitches)
+            .unwrap_or_default();
+
         let completed = if let Some(cmp) = &mut self.comparator {
             cmp.skip();
             cmp.is_completed()
         } else {
             false
         };
-        self.sync_target_highlight();
+
+        if !missed_pitches.is_empty() {
+            self.piano_anim.trigger_missed(&missed_pitches, now_s);
+        }
+        self.sync_target_highlight(now_s);
         if completed && matches!(self.state, AppState::Practicing) {
             self.stop_practice();
         }
     }
 
-    fn set_semitone_tolerance(&mut self, enabled: bool) {
+    fn set_semitone_tolerance(&mut self, enabled: bool, now_s: f64) {
         self.allow_semitone_tolerance = enabled;
         if !self.raw_notes.is_empty() {
             let was_practicing = matches!(self.state, AppState::Practicing);
@@ -183,15 +196,15 @@ impl PianoTrainerApp {
                 self.comparator_config(),
             ));
             self.last_feedback = None;
-            self.highlights.flashes.clear();
-            self.sync_target_highlight();
+            self.piano_anim.clear();
+            self.sync_target_highlight(now_s);
             if !was_practicing && matches!(self.state, AppState::ReadyToPractice) {
                 self.state = AppState::ReadyToPractice;
             }
         }
     }
 
-    fn poll_background_tasks(&mut self, ctx: &egui::Context, now: Instant) {
+    fn poll_background_tasks(&mut self, ctx: &egui::Context, now_s: f64) {
         if let Some(rx) = self.load_rx.take() {
             match rx.try_recv() {
                 Ok(LoadEvent::Loaded(audio)) => {
@@ -227,7 +240,7 @@ impl PianoTrainerApp {
                         self.transcription_progress = 1.0;
                         self.raw_notes = notes;
                         self.last_feedback = None;
-                        self.highlights.clear();
+                        self.piano_anim.clear();
 
                         if self.raw_notes.is_empty() {
                             self.comparator = None;
@@ -239,7 +252,7 @@ impl PianoTrainerApp {
                                 self.raw_notes.clone(),
                                 self.comparator_config(),
                             ));
-                            self.sync_target_highlight();
+                            self.sync_target_highlight(now_s);
                             self.state = AppState::ReadyToPractice;
                         }
                         keep_rx = false;
@@ -262,6 +275,8 @@ impl PianoTrainerApp {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
                     MicEvent::Note(detected) => {
+                        self.piano_anim.trigger_pressed(detected.pitch, now_s);
+
                         let outcome = self
                             .comparator
                             .as_mut()
@@ -270,16 +285,12 @@ impl PianoTrainerApp {
 
                         match outcome {
                             ComparisonOutcome::Hit { detected_pitch, .. } => {
-                                self.highlights.trigger_flash(
-                                    detected_pitch,
-                                    FlashKind::Correct,
-                                    now,
-                                );
+                                self.piano_anim.trigger_hit(detected_pitch, now_s);
                                 self.last_feedback = Some(LastFeedback {
                                     pitch: detected_pitch,
                                     outcome: FeedbackOutcome::Correct,
                                 });
-                                self.sync_target_highlight();
+                                self.sync_target_highlight(now_s);
                                 if self
                                     .comparator
                                     .as_ref()
@@ -292,11 +303,7 @@ impl PianoTrainerApp {
                                 }
                             }
                             ComparisonOutcome::WrongPitch { detected_pitch, .. } => {
-                                self.highlights.trigger_flash(
-                                    detected_pitch,
-                                    FlashKind::Wrong,
-                                    now,
-                                );
+                                self.piano_anim.trigger_wrong(detected_pitch, now_s);
                                 self.last_feedback = Some(LastFeedback {
                                     pitch: detected_pitch,
                                     outcome: FeedbackOutcome::Wrong,
@@ -321,87 +328,104 @@ impl PianoTrainerApp {
         }
     }
 
-    fn sync_target_highlight(&mut self) {
-        if let Some(cmp) = &self.comparator {
-            self.highlights.set_targets(cmp.current_target_pitches());
-        } else {
-            self.highlights.set_targets(Vec::new());
-        }
+    fn sync_target_highlight(&mut self, now_s: f64) {
+        let targets = self
+            .comparator
+            .as_ref()
+            .map(NoteComparator::current_target_pitches)
+            .unwrap_or_default();
+        self.piano_anim.sync_targets(targets, now_s);
     }
 }
 
 impl eframe::App for PianoTrainerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let now = Instant::now();
-        self.poll_background_tasks(ctx, now);
+        let now_s = ctx.input(|i| i.time);
+        self.poll_background_tasks(ctx, now_s);
 
-        self.highlights.prune_expired(now);
-        if self.highlights.has_active_flashes(now) {
-            ctx.request_repaint_after(Duration::from_millis(30));
+        self.piano_anim.prune(now_s);
+        if self.piano_anim.has_active_animations(now_s) {
+            ctx.request_repaint();
         } else if matches!(self.state, AppState::Practicing) {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.add_space(6.0);
-            let action = draw_top_bar(
-                ui,
-                &self.state,
-                self.file_name.as_deref(),
-                self.duration_secs,
-                self.transcription_progress,
-                self.raw_notes.len(),
-            );
-            ui.add_space(6.0);
+        let outer_margin = egui::Frame::none()
+            .fill(theme::BG)
+            .inner_margin(egui::Margin::symmetric(14.0, 10.0));
 
-            if action == TopBarAction::LoadFile {
-                self.open_audio_file(ctx);
-            }
-        });
+        egui::TopBottomPanel::top("top_bar")
+            .frame(outer_margin)
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                let action = draw_top_bar(
+                    ui,
+                    &self.state,
+                    self.file_name.as_deref(),
+                    self.duration_secs,
+                    self.transcription_progress,
+                    self.raw_notes.len(),
+                );
 
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.add_space(6.0);
-            let (hits, total_steps, current_step, completed) = match &self.comparator {
-                Some(cmp) => (
-                    cmp.hits(),
-                    cmp.total_steps(),
-                    cmp.current_step_index(),
-                    cmp.is_completed(),
-                ),
-                None => (0, 0, 0, false),
-            };
-
-            let view = StatusBarView {
-                state: &self.state,
-                target_pitches: &self.highlights.target_pitches,
-                hits,
-                total_steps,
-                current_step,
-                completed,
-                last_feedback: self.last_feedback,
-                allow_semitone_tolerance: self.allow_semitone_tolerance,
-            };
-            let action = draw_status_bar(ui, &view);
-            ui.add_space(6.0);
-
-            match action {
-                StatusBarAction::StartPractice => self.start_practice(ctx),
-                StatusBarAction::StopPractice => self.stop_practice(),
-                StatusBarAction::Skip => self.skip_current_step(),
-                StatusBarAction::Restart => self.restart_practice(),
-                StatusBarAction::ToggleSemitoneTolerance(tol) => {
-                    self.set_semitone_tolerance(tol);
+                if action == TopBarAction::LoadFile {
+                    self.open_audio_file(ctx);
                 }
-                StatusBarAction::None => {}
-            }
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(8.0);
-                draw_piano(ui, &self.highlights, now);
             });
-        });
+
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(outer_margin)
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                let (hits, total_steps, current_step, completed) = match &self.comparator {
+                    Some(cmp) => (
+                        cmp.hits(),
+                        cmp.total_steps(),
+                        cmp.current_step_index(),
+                        cmp.is_completed(),
+                    ),
+                    None => (0, 0, 0, false),
+                };
+
+                let view = StatusBarView {
+                    state: &self.state,
+                    target_pitches: &self.piano_anim.target_pitches,
+                    hits,
+                    total_steps,
+                    current_step,
+                    completed,
+                    last_feedback: self.last_feedback,
+                    allow_semitone_tolerance: self.allow_semitone_tolerance,
+                    score_scale: self.piano_anim.score_scale(now_s),
+                };
+                let action = draw_status_bar(ui, &view);
+
+                match action {
+                    StatusBarAction::StartPractice => self.start_practice(ctx, now_s),
+                    StatusBarAction::StopPractice => self.stop_practice(),
+                    StatusBarAction::Skip => self.skip_current_step(now_s),
+                    StatusBarAction::Restart => self.restart_practice(now_s),
+                    StatusBarAction::ToggleSemitoneTolerance(tol) => {
+                        self.set_semitone_tolerance(tol, now_s);
+                    }
+                    StatusBarAction::None => {}
+                }
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin::symmetric(14.0, 6.0)),
+            )
+            .show(ctx, |ui| {
+                let avail_h = ui.available_height();
+                let piano_h = (avail_h * 0.72).clamp(160.0, 290.0);
+                let top_pad = ((avail_h - piano_h) * 0.5).max(16.0);
+                ui.vertical_centered(|ui| {
+                    ui.add_space(top_pad);
+                    draw_piano(ui, &self.piano_anim, now_s, piano_h);
+                });
+            });
     }
 }
 
@@ -443,7 +467,6 @@ mod tests {
 
     #[test]
     fn end_to_end_load_transcribe_and_practice_flow() {
-        // Synthesize a 3-note melody (C4 -> E4 -> G4, 0.7s each with 0.2s gaps).
         let sr = 44_100u32;
         let melody = [60u8, 64, 67];
         let note_samples = (sr as f32 * 0.7) as usize;
@@ -455,7 +478,6 @@ mod tests {
             for i in 0..note_samples {
                 let t = i as f32 / sr as f32;
                 let env = (t * 25.0).min(1.0) * ((0.7 - t) * 25.0).clamp(0.0, 1.0);
-                // Add fundamental + gentle 2nd harmonic like a piano tone.
                 let s = env * (0.45 * (TAU * freq * t).sin() + 0.15 * (TAU * 2.0 * freq * t).sin());
                 pcm.push((s * i16::MAX as f32) as i16);
             }
@@ -475,7 +497,6 @@ mod tests {
             .write_all(&build_pcm16_wav(sr, &pcm))
             .unwrap();
 
-        // Exercise FLAC path when ffmpeg is available, otherwise WAV directly.
         let load_path = if Command::new("ffmpeg")
             .args([
                 "-y",
@@ -512,7 +533,6 @@ mod tests {
         let total = comparator.total_steps();
         let mut time_ms = 0u64;
 
-        // First play a wrong pitch on step 0 and verify WrongPitch feedback.
         let first_target = comparator.current_step().unwrap().required_pitch().unwrap();
         let wrong_pitch = if first_target < 108 {
             first_target + 1
@@ -531,7 +551,6 @@ mod tests {
         ));
         time_ms += 400;
 
-        // Now "play" every required target pitch through the real pitch detector -> comparator.
         while let Some(step) = comparator.current_step() {
             let target = step.required_pitch().unwrap();
             let wave: Vec<f32> = (0..det_cfg.window_size)

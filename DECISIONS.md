@@ -21,3 +21,8 @@
 - Pitch tolerance: exact MIDI match by default (configurable to ±1 semitone in `ComparatorConfig`).
 - Progression mode: wait-for-user mode with a "Skip" button and "Restart" button.
 - Chords in target notes: group simultaneous target notes (within onset window), highlight all keys in the chord on the keyboard, and require the highest note (melody note) to be played to advance (consistent with monophonic mic input).
+
+## 2026-12-25: Phase 8 Dark Palette & Bundled Typography
+- Palette: Tokyo Night / Catppuccin-inspired dark theme (`#1e1e2e` background, `#282a36` panels, `#313444` interactive surfaces, `#7aa2f7` target accent, `#9ece6a` hit success, `#f7768e` wrong error, `#e0af68` missed amber, `#c0caf5` primary text).
+- Fonts: Embedded `Inter-Regular.ttf` (Proportional) and `JetBrainsMono-Regular.ttf` (Monospace for note names, timestamps, and score) via `include_bytes!` while keeping egui's default fonts as fallbacks for symbol coverage.
+- Animations: All key transitions (~150ms fade), flashes (~320ms), wrong-hit shakes (~200ms damped sine), score pops, and floating `✓ +1` popups are driven by `ctx.input(|i| i.time)` so animations are strictly framerate-independent.

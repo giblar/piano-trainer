@@ -38,3 +38,20 @@
 - [x] End-to-end flow works: load -> transcribe -> practice
 - [x] Verified with synthesized multi-note FLAC/WAV songs & 3-minute release benchmark (4.29s)
 - [x] KNOWN_ISSUES.md updated with findings
+
+## Phase 8: UI Polish
+- [x] Dark theme palette (`#1e1e2e` bg, `#282a36` panels, `#7aa2f7`/`#9ece6a`/`#f7768e` accents) & rounded styling
+- [x] Bundled Inter + JetBrains Mono fonts via `include_bytes!` + `FontDefinitions`
+- [x] Redesigned top bar (title, primary Load Audio button, file metadata pill, status pill & progress bar)
+- [x] Redesigned bottom bar (large target note readout, animated score pop, transport buttons, feedback & progress)
+- [x] Realistic 88-key piano keyboard (shadows, 60% black keys, fallboard shadow, subtle C1–C8 labels)
+- [x] Time-based animations in `ui/anim.rs` (150ms target fade, pressed state, green glow + `✓ +1` popup, red 200ms shake, missed flash)
+
+## Phase 9: Game Mode
+- [ ] Shared comparison helpers extracted for both Practice and Game modes
+- [ ] Practice vs Game mode toggle in top bar
+- [ ] Falling notes highway (`ui/highway.rs`, 60% highway / 40% piano split, hit line, key-aligned blocks)
+- [ ] Time-based scrolling (3000ms look-ahead, duration-scaled height, hand/octave colors, active glow)
+- [ ] Game clock & hit/wrong/miss loop (hit sparkle, wrong red shake, missed fade-out)
+- [ ] End-of-game results screen (score, accuracy %, Play Again button)
+- [ ] Unit tests for highway timing math and game hit/miss decision logic

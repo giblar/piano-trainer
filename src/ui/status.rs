@@ -17,6 +17,7 @@ pub enum StatusBarAction {
     StopPractice,
     Skip,
     Restart,
+    ToggleSemitoneTolerance(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +147,7 @@ pub struct StatusBarView<'a> {
     pub current_step: usize,
     pub completed: bool,
     pub last_feedback: Option<LastFeedback>,
+    pub allow_semitone_tolerance: bool,
 }
 
 /// Draw bottom status bar (target note, score, progress, practice controls, last detected note).
@@ -154,7 +156,7 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
 
     let can_practice = matches!(
         view.state,
-        AppState::ReadyToPractice | AppState::Practicing
+        AppState::ReadyToPractice | AppState::Practicing | AppState::Error(_)
     ) && view.total_steps > 0;
     let is_practicing = matches!(view.state, AppState::Practicing);
 
@@ -164,7 +166,11 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
         } else {
             format_target_notes(view.target_pitches)
         };
-        ui.label(RichText::new(format!("Target: {target_text}")).strong().size(16.0));
+        ui.label(
+            RichText::new(format!("Target: {target_text}"))
+                .strong()
+                .size(16.0),
+        );
 
         ui.separator();
 
@@ -202,6 +208,16 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
                 }
             }
         }
+
+        ui.separator();
+        let mut tol = view.allow_semitone_tolerance;
+        if ui
+            .checkbox(&mut tol, "±1 semitone")
+            .on_hover_text("Allow ±1 semitone pitch tolerance instead of exact MIDI match")
+            .changed()
+        {
+            action = StatusBarAction::ToggleSemitoneTolerance(tol);
+        }
     });
 
     ui.add_space(4.0);
@@ -214,7 +230,11 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
                 FeedbackOutcome::Wrong => ("wrong", Color32::from_rgb(248, 113, 113)),
             };
             ui.label("Last detected:");
-            ui.label(RichText::new(format!("{note_name} ({tag})")).color(color).strong());
+            ui.label(
+                RichText::new(format!("{note_name} ({tag})"))
+                    .color(color)
+                    .strong(),
+            );
         } else {
             ui.label(RichText::new("Last detected: —").color(Color32::GRAY));
         }
@@ -225,7 +245,11 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
             ui.add(
                 ProgressBar::new(progress)
                     .desired_width(220.0)
-                    .text(format!("Step {}/{}", view.current_step.min(view.total_steps), view.total_steps)),
+                    .text(format!(
+                        "Step {}/{}",
+                        view.current_step.min(view.total_steps),
+                        view.total_steps
+                    )),
             );
         }
     });

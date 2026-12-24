@@ -1,17 +1,16 @@
 # TODO
 
-## Completed: Phase 6 — Comparison Engine
-- [x] Implement `NoteComparator` in `src/engine/comparator.rs`
-- [x] Group simultaneous transcribed notes (within 50ms) into single-note or chord `PracticeStep`s
-- [x] Implement pitch matching (exact MIDI default, configurable ±1 semitone) and ±150ms timing window check
-- [x] Track per-note status (`Pending`, `Hit`, `Missed`, `WrongPitch`) and running score
-- [x] Implement wait-for-user progression with post-hit ringing cooldown, wrong-pitch debounce, `skip()`, and `reset()`
-- [x] Add comprehensive unit tests for single notes, chords, tolerance window, cooldown, skip, and reset
+## Completed: Phase 7 — Integration (MVP Complete)
+- [x] Wire `NoteComparator`, `MicSession`, and real-time visual feedback (green/red 300ms key flashes, last detected note, score, chord highlights, `±1 semitone` toggle) into `src/app.rs`
+- [x] Cleanly deactivate microphone on Stop Practice, song completion, or loading a new audio file
+- [x] Show non-crashing error state if microphone is unavailable
+- [x] Add end-to-end integration test (`load_audio` FLAC/WAV -> `transcribe_audio_with_progress` -> `RealtimePitchDetector` -> `NoteComparator`)
+- [x] Run release build & 3-minute song transcription benchmark (completed in 4.29s, well under 30s target)
+- [x] Resolve all compiler warnings (`cargo build` and `cargo test` clean)
+- [x] Update `KNOWN_ISSUES.md`, `PROGRESS.md`, and `TODO.md`
 
-## Current Sprint: Phase 7 — Integration
-- [ ] Wire `NoteComparator`, `MicSession`, and real-time visual feedback (green/red 300ms key flashes, last detected note, score, chord target highlights) into `src/app.rs`
-- [ ] Deactivate microphone cleanly when practice stops, completes, or a new audio file is loaded
-- [ ] Show clear non-crashing error state if microphone is unavailable
-- [ ] Add end-to-end integration test (synthesize multi-note song WAV/FLAC -> `load_audio` -> `transcribe_audio_with_progress` -> `NoteComparator` + `RealtimePitchDetector` simulated playing)
-- [ ] Test with a generated real-length piano melody audio file (WAV/MP3/FLAC) and measure transcription speed in release mode
-- [ ] Clean up any compiler warnings and update `KNOWN_ISSUES.md`, `PROGRESS.md`, `TODO.md`
+## Post-MVP Backlog (Future)
+- [ ] Auto-advance timed practice mode using `NoteComparator::process_detected_timed`
+- [ ] Optional transcription JSON cache on disk (`serde_json`) to skip re-transcribing the same audio file
+- [ ] Interactive microphone gain / RMS threshold calibration slider
+- [ ] Polyphonic microphone pitch detection

@@ -51,6 +51,7 @@ impl RealtimePitchDetector {
         }
     }
 
+    #[allow(dead_code)]
     pub fn config(&self) -> &PitchDetectorConfig {
         &self.config
     }

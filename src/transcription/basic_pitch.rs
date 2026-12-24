@@ -339,4 +339,42 @@ mod tests {
         let notes = finished_notes.expect("should finish");
         assert!(notes.iter().any(|n| n.pitch == 69));
     }
+
+    #[test]
+    #[ignore = "performance check: run with `cargo test --release -- --ignored --nocapture`"]
+    fn benchmark_3_minute_song_transcription_under_30s() {
+        let sr = 44_100u32;
+        let duration_secs = 180.0_f32;
+        let total_samples = (sr as f32 * duration_secs) as usize;
+        // Synthesize a 3-minute repeating C-major arpeggio at 44.1 kHz.
+        let freqs = [261.63_f32, 329.63, 392.0, 523.25];
+        let samples: Vec<f32> = (0..total_samples)
+            .map(|i| {
+                let sec = i / (sr as usize);
+                let freq = freqs[sec % freqs.len()];
+                0.4 * (TAU * freq * i as f32 / sr as f32).sin()
+            })
+            .collect();
+        let audio = AudioData {
+            samples,
+            sample_rate: sr,
+            duration_secs,
+        };
+
+        let start = std::time::Instant::now();
+        let notes = transcribe_audio_with_progress(&audio, |_| {})
+            .expect("3-minute transcription should succeed");
+        let elapsed = start.elapsed();
+        println!(
+            "Transcribed 3-minute 44.1kHz song in {:.2}s ({} notes detected)",
+            elapsed.as_secs_f32(),
+            notes.len()
+        );
+        assert!(!notes.is_empty());
+        assert!(
+            elapsed.as_secs_f32() < 30.0,
+            "expected < 30s, took {:.2}s",
+            elapsed.as_secs_f32()
+        );
+    }
 }

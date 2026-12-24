@@ -27,6 +27,7 @@ pub enum MicEvent {
     /// A confident piano-range note was detected from the microphone.
     Note(DetectedNote),
     /// A stream error occurred while listening.
+    #[allow(dead_code)]
     Error(String),
 }
 

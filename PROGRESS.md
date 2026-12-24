@@ -20,9 +20,9 @@
 - [x] Notes filtered to piano range and sorted
 
 ## Phase 4: Piano UI
-- [ ] 88-key keyboard rendered with correct layout
-- [ ] Key highlighting logic (target / correct / wrong)
-- [ ] Status bar with target note and score
+- [x] 88-key keyboard rendered with correct layout
+- [x] Key highlighting logic (target / correct / wrong)
+- [x] Status bar with target note and score
 
 ## Phase 5: Microphone + Pitch Detection
 - [ ] Audio input capture working (PulseAudio on Linux / cpal)

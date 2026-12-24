@@ -52,6 +52,7 @@
 - [x] Practice vs Game mode toggle in top bar
 - [x] Falling notes highway (`ui/highway.rs`, 60% highway / 40% piano split, hit line, key-aligned blocks)
 - [x] Time-based scrolling (3000ms look-ahead, duration-scaled height, hand/octave colors, active glow)
-- [x] Game clock & hit/wrong/miss loop (hit sparkle, wrong red shake, missed fade-out)
+- [x] Game clock & Wait-for-Note pausing (blocks pause at hit line until matching mic input or Skip)
+- [x] Demo Auto-Play mode with built-in polyphonic piano synth (`audio/synth.rs`) synced to highway & keyboard
 - [x] End-of-game results screen (score, accuracy %, Play Again button)
-- [x] Unit tests for highway timing math and game hit/miss decision logic
+- [x] Unit tests for highway timing math, piano synth, Wait-for-Note pausing, and Demo sync

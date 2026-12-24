@@ -20,6 +20,8 @@ pub enum StatusBarAction {
     None,
     StartSession,
     StopSession,
+    StartDemo,
+    StopDemo,
     Skip,
     Restart,
     ToggleSemitoneTolerance(bool),
@@ -71,6 +73,14 @@ fn primary_button(label: &str) -> Button<'_> {
     .min_size(Vec2::new(106.0, 32.0))
 }
 
+fn demo_button(label: &str) -> Button<'_> {
+    Button::new(RichText::new(label).color(theme::SUCCESS).strong().size(13.0))
+        .fill(Color32::from_rgba_unmultiplied(0x9e, 0xce, 0x6a, 28))
+        .stroke(Stroke::new(1.0_f32, theme::SUCCESS))
+        .rounding(Rounding::same(theme::BUTTON_ROUNDING))
+        .min_size(Vec2::new(96.0, 32.0))
+}
+
 fn danger_button(label: &str) -> Button<'_> {
     Button::new(
         RichText::new(label)
@@ -114,10 +124,13 @@ fn mode_tab_button(label: &str, selected: bool) -> Button<'_> {
 }
 
 /// Draw top bar: app title, Practice/Game mode toggle, Load Audio button, file metadata, status/progress.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_top_bar(
     ui: &mut Ui,
     state: &AppState,
     mode: AppMode,
+    is_demo_playing: bool,
+    is_waiting_for_hit: bool,
     file_name: Option<&str>,
     duration_secs: Option<f32>,
     transcription_progress: f32,
@@ -203,7 +216,15 @@ pub fn draw_top_bar(
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                draw_status_pill(ui, state, mode, transcription_progress, note_count);
+                draw_status_pill(
+                    ui,
+                    state,
+                    mode,
+                    is_demo_playing,
+                    is_waiting_for_hit,
+                    transcription_progress,
+                    note_count,
+                );
             });
         });
 
@@ -246,22 +267,31 @@ fn draw_status_pill(
     ui: &mut Ui,
     state: &AppState,
     mode: AppMode,
+    is_demo_playing: bool,
+    is_waiting_for_hit: bool,
     transcription_progress: f32,
     note_count: usize,
 ) {
-    let (label, color) = match state {
-        AppState::Idle => ("Idle".to_string(), theme::TEXT_MUTED),
-        AppState::LoadingAudio => ("Decoding audio...".to_string(), theme::ACCENT),
-        AppState::Transcribing => {
-            let pct = (transcription_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
-            (format!("Transcribing {pct}%"), theme::ACCENT)
+    let (label, color) = if is_demo_playing {
+        ("Demo Playing".to_string(), theme::SUCCESS)
+    } else {
+        match state {
+            AppState::Idle => ("Idle".to_string(), theme::TEXT_MUTED),
+            AppState::LoadingAudio => ("Decoding audio...".to_string(), theme::ACCENT),
+            AppState::Transcribing => {
+                let pct = (transcription_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+                (format!("Transcribing {pct}%"), theme::ACCENT)
+            }
+            AppState::ReadyToPractice => (format!("Ready · {note_count} notes"), theme::SUCCESS),
+            AppState::Practicing => match mode {
+                AppMode::Practice => ("Listening".to_string(), theme::ACCENT),
+                AppMode::Game if is_waiting_for_hit => {
+                    ("Waiting for note".to_string(), theme::ACCENT)
+                }
+                AppMode::Game => ("Playing".to_string(), theme::SUCCESS),
+            },
+            AppState::Error(_) => ("Error".to_string(), theme::ERROR),
         }
-        AppState::ReadyToPractice => (format!("Ready · {note_count} notes"), theme::SUCCESS),
-        AppState::Practicing => match mode {
-            AppMode::Practice => ("Listening".to_string(), theme::ACCENT),
-            AppMode::Game => ("Playing".to_string(), theme::SUCCESS),
-        },
-        AppState::Error(_) => ("Error".to_string(), theme::ERROR),
     };
 
     egui::Frame::none()
@@ -291,6 +321,7 @@ fn draw_status_pill(
 pub struct StatusBarView<'a> {
     pub state: &'a AppState,
     pub mode: AppMode,
+    pub is_demo_playing: bool,
     pub target_pitches: &'a [u8],
     pub hits: usize,
     pub total_steps: usize,
@@ -315,18 +346,25 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
         ui.horizontal(|ui| {
             // Large target note readout
             ui.vertical(|ui| {
+                let caption = if view.is_demo_playing {
+                    "NOW PLAYING"
+                } else {
+                    "TARGET NOTE"
+                };
                 ui.label(
-                    RichText::new("TARGET NOTE")
+                    RichText::new(caption)
                         .color(theme::TEXT_MUTED)
                         .size(10.5)
                         .strong(),
                 );
-                let target_text = if view.completed && view.total_steps > 0 {
+                let target_text = if !view.is_demo_playing && view.completed && view.total_steps > 0
+                {
                     "Complete".to_string()
                 } else {
                     format_target_notes(view.target_pitches)
                 };
-                let target_color = if view.completed && view.total_steps > 0 {
+                let target_color = if view.is_demo_playing || (view.completed && view.total_steps > 0)
+                {
                     theme::SUCCESS
                 } else {
                     theme::ACCENT
@@ -346,7 +384,7 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
             // Animated score readout
             ui.vertical(|ui| {
                 ui.label(
-                    RichText::new("SCORE")
+                    RichText::new(if view.is_demo_playing { "NOTES" } else { "SCORE" })
                         .color(theme::TEXT_MUTED)
                         .size(10.5)
                         .strong(),
@@ -373,17 +411,19 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
             ui.vertical(|ui| {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if is_active {
+                    if view.is_demo_playing {
+                        if ui.add(danger_button("Stop Demo")).clicked() {
+                            action = StatusBarAction::StopDemo;
+                        }
+                    } else if is_active {
                         if ui.add(danger_button("Stop")).clicked() {
                             action = StatusBarAction::StopSession;
                         }
-                        if view.mode == AppMode::Practice {
-                            if ui
-                                .add_enabled(!view.completed, secondary_button("Skip"))
-                                .clicked()
-                            {
-                                action = StatusBarAction::Skip;
-                            }
+                        if ui
+                            .add_enabled(!view.completed, secondary_button("Skip"))
+                            .clicked()
+                        {
+                            action = StatusBarAction::Skip;
                         }
                         if ui.add(secondary_button("Restart")).clicked() {
                             action = StatusBarAction::Restart;
@@ -399,6 +439,17 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
                         {
                             action = StatusBarAction::StartSession;
                         }
+                        if view.mode == AppMode::Game {
+                            if ui
+                                .add_enabled(can_start, demo_button("Play Demo"))
+                                .on_hover_text(
+                                    "Let the computer play the transcribed notes so you can hear the analysis",
+                                )
+                                .clicked()
+                            {
+                                action = StatusBarAction::StartDemo;
+                            }
+                        }
                         if view.total_steps > 0 && (view.progress_steps > 0 || view.hits > 0) {
                             if ui.add(secondary_button("Restart")).clicked() {
                                 action = StatusBarAction::Restart;
@@ -406,16 +457,18 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
                         }
                     }
 
-                    ui.add_space(6.0);
-                    let mut tol = view.allow_semitone_tolerance;
-                    if ui
-                        .checkbox(&mut tol, "±1 semitone")
-                        .on_hover_text(
-                            "Allow ±1 semitone pitch tolerance instead of exact MIDI match",
-                        )
-                        .changed()
-                    {
-                        action = StatusBarAction::ToggleSemitoneTolerance(tol);
+                    if !view.is_demo_playing {
+                        ui.add_space(6.0);
+                        let mut tol = view.allow_semitone_tolerance;
+                        if ui
+                            .checkbox(&mut tol, "±1 semitone")
+                            .on_hover_text(
+                                "Allow ±1 semitone pitch tolerance instead of exact MIDI match",
+                            )
+                            .changed()
+                        {
+                            action = StatusBarAction::ToggleSemitoneTolerance(tol);
+                        }
                     }
                 });
             });
@@ -424,29 +477,37 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Last detected:")
-                                .color(theme::TEXT_MUTED)
-                                .size(12.5),
-                        );
-                        if let Some(fb) = view.last_feedback {
-                            let note_name = midi_to_note_name(fb.pitch);
-                            let (tag, color) = match fb.outcome {
-                                FeedbackOutcome::Correct => ("✓ correct", theme::SUCCESS),
-                                FeedbackOutcome::Wrong => ("× wrong", theme::ERROR),
-                            };
+                        if view.is_demo_playing {
                             ui.label(
-                                RichText::new(format!("{note_name}  {tag}"))
-                                    .font(FontId::new(13.0, FontFamily::Monospace))
-                                    .color(color)
-                                    .strong(),
+                                RichText::new("Audio preview: computer playing transcribed notes")
+                                    .color(theme::SUCCESS)
+                                    .size(12.0),
                             );
                         } else {
                             ui.label(
-                                RichText::new("—")
-                                    .font(FontId::new(13.0, FontFamily::Monospace))
-                                    .color(theme::TEXT_MUTED),
+                                RichText::new("Last detected:")
+                                    .color(theme::TEXT_MUTED)
+                                    .size(12.5),
                             );
+                            if let Some(fb) = view.last_feedback {
+                                let note_name = midi_to_note_name(fb.pitch);
+                                let (tag, color) = match fb.outcome {
+                                    FeedbackOutcome::Correct => ("✓ correct", theme::SUCCESS),
+                                    FeedbackOutcome::Wrong => ("× wrong", theme::ERROR),
+                                };
+                                ui.label(
+                                    RichText::new(format!("{note_name}  {tag}"))
+                                        .font(FontId::new(13.0, FontFamily::Monospace))
+                                        .color(color)
+                                        .strong(),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("—")
+                                        .font(FontId::new(13.0, FontFamily::Monospace))
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            }
                         }
                     });
 
@@ -454,9 +515,14 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
                         ui.add_space(4.0);
                         let progress = (view.progress_steps as f32 / view.total_steps as f32)
                             .clamp(0.0, 1.0);
+                        let bar_color = if view.is_demo_playing {
+                            theme::SUCCESS
+                        } else {
+                            theme::ACCENT
+                        };
                         ui.add(
                             ProgressBar::new(progress)
-                                .fill(theme::ACCENT)
+                                .fill(bar_color)
                                 .desired_width(210.0)
                                 .desired_height(14.0)
                                 .rounding(Rounding::same(5.0))

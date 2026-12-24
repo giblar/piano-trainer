@@ -236,6 +236,15 @@ impl PianoAnimState {
         state.pressed_until = Some(now_s + PRESSED_HOLD_S);
     }
 
+    /// Subtle green key flash + pressed state for Demo Auto-Play (no score pop or +1 badge).
+    pub fn trigger_demo_note(&mut self, pitch: u8, now_s: f64) {
+        let state = self.keys.entry(pitch).or_default();
+        state.flash_kind = Some(FlashKind::Correct);
+        state.flash_start = Some(now_s);
+        state.shake_start = None;
+        state.pressed_until = Some(now_s + PRESSED_HOLD_S);
+    }
+
     pub fn trigger_hit(&mut self, pitch: u8, now_s: f64) {
         let state = self.keys.entry(pitch).or_default();
         state.flash_kind = Some(FlashKind::Correct);

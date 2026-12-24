@@ -74,7 +74,7 @@ pub fn block_vertical_bounds(
     Some((top_y, bottom_y))
 }
 
-/// Color per hand (split at Middle C = MIDI 60): left hand blue, right hand green/teal.
+/// Color per hand (split at Middle C = MIDI 60): left hand blue, right hand green.
 fn block_base_color(pitch: u8) -> Color32 {
     let black = is_black_key(pitch);
     if pitch < 60 {
@@ -104,6 +104,7 @@ pub fn paint_highway(
     keys: &[KeyRect],
     game: Option<&GameEngine>,
     is_running: bool,
+    is_demo: bool,
     look_ahead_ms: f32,
 ) -> ResultsAction {
     let painter = ui.painter_at(highway_rect);
@@ -162,6 +163,7 @@ pub fn paint_highway(
 
     if let Some(game) = game {
         let song_ms = game.song_time_ms();
+        let visual_ms = game.visual_time_ms();
         let active_idx = game.active_step_index();
         let px_per_ms = pixels_per_ms(highway_rect.height(), look_ahead_ms);
         let miss_tail_px = px_per_ms * MISS_FADE_MS + 40.0;
@@ -170,17 +172,18 @@ pub fn paint_highway(
             let status = gstep.status();
             let is_active = active_idx == Some(step_idx);
 
-            // Compute fade/shrink progress for resolved blocks.
-            let (hit_progress, miss_progress) = match (status.clone(), gstep.resolved_at_song_ms) {
+            // Compute fade/shrink progress using monotonic visual_time_ms so animations
+            // always complete smoothly even when song_time_ms pauses in Wait-for-Note mode.
+            let (hit_progress, miss_progress) = match (status.clone(), gstep.resolved_at_visual_ms) {
                 (NoteStatus::Hit, Some(res_ms)) => {
-                    let elapsed = (song_ms - res_ms).max(0) as f32;
+                    let elapsed = (visual_ms - res_ms).max(0) as f32;
                     if elapsed >= HIT_ANIM_MS {
                         continue;
                     }
                     (Some((elapsed / HIT_ANIM_MS).clamp(0.0, 1.0)), None)
                 }
                 (NoteStatus::Missed, Some(res_ms)) => {
-                    let elapsed = (song_ms - res_ms).max(0) as f32;
+                    let elapsed = (visual_ms - res_ms).max(0) as f32;
                     if elapsed >= MISS_FADE_MS {
                         continue;
                     }
@@ -190,9 +193,9 @@ pub fn paint_highway(
             };
 
             // Horizontal shake on wrong hit (shared shake_offset_x helper).
-            let (shake_x, wrong_tint) = match gstep.wrong_shake_at_song_ms {
+            let (shake_x, wrong_tint) = match gstep.wrong_shake_at_visual_ms {
                 Some(shake_ms) => {
-                    let elapsed_s = (song_ms - shake_ms) as f64 / 1000.0;
+                    let elapsed_s = (visual_ms - shake_ms) as f64 / 1000.0;
                     if (0.0..SHAKE_DURATION_S).contains(&elapsed_s) {
                         let dx = shake_offset_x(
                             elapsed_s,
@@ -235,7 +238,6 @@ pub fn paint_highway(
                     Pos2::new(key.rect.right() - x_inset + shake_x, bottom_y),
                 );
 
-                // Base hand color (semi-transparent so overlapping notes remain visible).
                 let mut color = block_base_color(pn.target.pitch);
                 let mut alpha: f32 = 205.0;
 
@@ -251,8 +253,8 @@ pub fn paint_highway(
                     rect = rect.shrink2(Vec2::new(shrink_x, shrink_y));
                     alpha = (1.0 - p) * 235.0;
 
-                    // Subtle expanding sparkle ring at the hit line on the required key.
-                    if Some(pn.target.pitch) == required_pitch {
+                    // Expanding sparkle ring at the hit line.
+                    if Some(pn.target.pitch) == required_pitch || is_demo {
                         let ring_center = Pos2::new(key.rect.center().x, hit_line_y - 2.0);
                         let radius = 6.0 + 24.0 * eased;
                         let ring_alpha = ((1.0 - p) * 200.0).round() as u8;
@@ -283,7 +285,7 @@ pub fn paint_highway(
                 );
 
                 let stroke = if is_active && hit_progress.is_none() && miss_progress.is_none() {
-                    let glow_alpha = 110u8;
+                    let glow_alpha = if game.is_waiting_for_hit() { 155u8 } else { 110u8 };
                     painter.rect_stroke(
                         rect.expand(2.0),
                         Rounding::same(6.5),
@@ -312,7 +314,6 @@ pub fn paint_highway(
 
                 painter.rect(rect, Rounding::same(5.0), fill, stroke);
 
-                // Label note name inside tall enough blocks for readability.
                 if rect.height() >= 22.0 && rect.width() >= 14.0 && alpha > 90.0 {
                     painter.text(
                         Pos2::new(rect.center().x, rect.bottom() - 4.0),
@@ -325,27 +326,54 @@ pub fn paint_highway(
             }
         }
 
-        // Lead-in indicator while song_time_ms < 0 during an active run.
-        if is_running && song_ms < 0 {
-            let secs_left = ((-song_ms) as f32 / 1000.0).ceil() as i32;
-            painter.text(
-                highway_rect.center(),
-                Align2::CENTER_CENTER,
-                format!("Starting in {secs_left}..."),
-                FontId::new(22.0, FontFamily::Monospace),
-                Color32::from_rgba_unmultiplied(
-                    theme::TEXT.r(),
-                    theme::TEXT.g(),
-                    theme::TEXT.b(),
-                    210,
-                ),
+        // Contextual highway HUD hints
+        if is_demo {
+            let badge_rect = Rect::from_min_size(
+                Pos2::new(highway_rect.right() - 172.0, highway_rect.top() + 12.0),
+                Vec2::new(158.0, 26.0),
             );
+            painter.rect(
+                badge_rect,
+                Rounding::same(6.0),
+                Color32::from_rgba_unmultiplied(0x9e, 0xce, 0x6a, 34),
+                Stroke::new(1.0_f32, theme::SUCCESS),
+            );
+            painter.text(
+                badge_rect.center(),
+                Align2::CENTER_CENTER,
+                "AUTO-PLAY DEMO",
+                FontId::new(11.5, FontFamily::Monospace),
+                theme::SUCCESS,
+            );
+        } else if is_running && game.is_waiting_for_hit() {
+            if let Some(idx) = game.active_step_index() {
+                if let Some(req) = game.steps()[idx].practice.required_pitch() {
+                    let note_name = midi_to_note_name(req);
+                    let pill_rect = Rect::from_center_size(
+                        Pos2::new(highway_rect.center().x, highway_rect.top() + 24.0),
+                        Vec2::new(210.0, 28.0),
+                    );
+                    painter.rect(
+                        pill_rect,
+                        Rounding::same(14.0),
+                        Color32::from_rgba_unmultiplied(0x7a, 0xa2, 0xf7, 36),
+                        Stroke::new(1.0_f32, theme::ACCENT),
+                    );
+                    painter.text(
+                        pill_rect.center(),
+                        Align2::CENTER_CENTER,
+                        format!("Play {note_name} to continue"),
+                        FontId::new(12.5, FontFamily::Monospace),
+                        theme::ACCENT_HOVER,
+                    );
+                }
+            }
         } else if !is_running && !game.should_show_results() && game.resolved_steps() == 0 {
             painter.text(
                 Pos2::new(highway_rect.center().x, highway_rect.top() + 26.0),
                 Align2::CENTER_CENTER,
-                "Press Start Game to begin falling notes",
-                FontId::proportional(14.0),
+                "Press Start Game to play (pauses on each note) or Play Demo to listen",
+                FontId::proportional(13.5),
                 theme::TEXT_MUTED,
             );
         }
@@ -360,6 +388,7 @@ pub fn paint_highway(
     }
 
     // Glowing horizontal hit line at the highway/keyboard boundary.
+    let line_color = if is_demo { theme::SUCCESS } else { theme::ACCENT };
     painter.line_segment(
         [
             Pos2::new(highway_rect.left() + 1.0, hit_line_y),
@@ -367,7 +396,7 @@ pub fn paint_highway(
         ],
         Stroke::new(
             4.0_f32,
-            Color32::from_rgba_unmultiplied(theme::ACCENT.r(), theme::ACCENT.g(), theme::ACCENT.b(), 65),
+            Color32::from_rgba_unmultiplied(line_color.r(), line_color.g(), line_color.b(), 65),
         ),
     );
     painter.line_segment(
@@ -375,13 +404,15 @@ pub fn paint_highway(
             Pos2::new(highway_rect.left() + 1.0, hit_line_y),
             Pos2::new(highway_rect.right() - 1.0, hit_line_y),
         ],
-        Stroke::new(1.5_f32, theme::ACCENT),
+        Stroke::new(1.5_f32, line_color),
     );
 
-    // End-of-game results card overlay when all notes have been processed.
-    if let Some(game) = game {
-        if game.should_show_results() {
-            return draw_results_overlay(ui, highway_rect, game);
+    // End-of-game results card overlay (for player runs, not Demo Auto-Play).
+    if !is_demo {
+        if let Some(game) = game {
+            if game.should_show_results() {
+                return draw_results_overlay(ui, highway_rect, game);
+            }
         }
     }
 
@@ -391,7 +422,6 @@ pub fn paint_highway(
 fn draw_results_overlay(ui: &mut Ui, highway_rect: Rect, game: &GameEngine) -> ResultsAction {
     let mut action = ResultsAction::None;
 
-    // Subtle dim backdrop over highway
     ui.painter().rect_filled(
         highway_rect,
         Rounding::same(8.0),
@@ -435,7 +465,7 @@ fn draw_results_overlay(ui: &mut Ui, highway_rect: Rect, game: &GameEngine) -> R
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(format!(
-                            "Score: {}/{}   ·   Missed: {}",
+                            "Score: {}/{}   ·   Skipped: {}",
                             game.hits(),
                             game.total_steps(),
                             game.misses()
@@ -495,19 +525,15 @@ mod tests {
         let height = 300.0;
         let look_ahead = 3000.0;
 
-        // At time_until_hit == 0 -> bottom sits exactly at hit line (top + height = 350).
         let at_hit = block_y_bottom(top, height, 0.0, look_ahead);
         assert!((at_hit - 350.0).abs() < 1e-4);
 
-        // At time_until_hit == look_ahead -> bottom sits at top of highway (50).
         let at_top = block_y_bottom(top, height, look_ahead, look_ahead);
         assert!((at_top - 50.0).abs() < 1e-4);
 
-        // Halfway through look-ahead (1500ms) -> halfway down (200).
         let at_mid = block_y_bottom(top, height, 1500.0, look_ahead);
         assert!((at_mid - 200.0).abs() < 1e-4);
 
-        // Scroll speed is constant: 300px / 3000ms = 0.1 px/ms.
         assert!((pixels_per_ms(height, look_ahead) - 0.1).abs() < 1e-6);
     }
 
@@ -515,20 +541,17 @@ mod tests {
     fn block_vertical_bounds_scales_duration_and_clamps_minimum_height() {
         let top = 0.0;
         let height = 300.0;
-        let look_ahead = 3000.0; // 0.1 px/ms
+        let look_ahead = 3000.0;
 
-        // 500ms duration -> 50px height, at song_time = 1000ms (start = 2500 -> time_until = 1500 -> bottom = 150)
         let (t, b) =
             block_vertical_bounds(top, height, 2500, 3000, 1000, look_ahead, 18.0, 50.0).unwrap();
         assert!((b - 150.0).abs() < 1e-4);
         assert!((b - t - 50.0).abs() < 1e-4);
 
-        // Very short 50ms note -> 5px raw, clamped to min_height_px = 18.0
         let (t_short, b_short) =
             block_vertical_bounds(top, height, 2500, 2550, 1000, look_ahead, 18.0, 50.0).unwrap();
         assert!((b_short - t_short - 18.0).abs() < 1e-4);
 
-        // Future note beyond look-ahead (start = 5000, song_time = 1000 -> time_until = 4000 > 3000) -> not visible
         assert!(
             block_vertical_bounds(top, height, 5000, 5500, 1000, look_ahead, 18.0, 50.0).is_none()
         );

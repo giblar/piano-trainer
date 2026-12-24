@@ -46,17 +46,17 @@ struct PianoVoice {
 impl PianoVoice {
     fn new(note: &NoteEvent) -> Self {
         let freq_hz = midi_to_hz(note.pitch);
-        let duration_ms = note.end_time_ms.saturating_sub(note.start_time_ms).max(120);
-        // Higher piano strings decay faster than bass strings.
+        let duration_ms = note.end_time_ms.saturating_sub(note.start_time_ms).max(110);
+        // Higher piano strings decay faster than bass strings (acoustic piano scaling).
         let pitch_norm = ((note.pitch as f32 - 21.0) / 87.0).clamp(0.0, 1.0);
-        let decay_rate = 1.1 + pitch_norm * 2.6;
+        let decay_rate = 0.85 + pitch_norm * 2.8;
         Self {
             freq_hz,
             velocity: note.velocity.clamp(0.25, 1.0),
             phase: 0.0,
             age_s: 0.0,
             duration_s: duration_ms as f32 / 1000.0,
-            release_s: 0.14,
+            release_s: 0.24,
             decay_rate,
         }
     }
@@ -65,16 +65,17 @@ impl PianoVoice {
         self.age_s >= self.duration_s + self.release_s
     }
 
-    /// Render one mono sample and advance phase/envelope.
+    /// Render one mono sample with warm acoustic-piano harmonic decay and crisp hammer attack.
     fn next_sample(&mut self, dt: f32, nyquist: f32) -> f32 {
         let t = self.age_s;
         self.age_s += dt;
 
-        // Crisp 6ms hammer attack + natural string decay + smooth damper release.
-        let attack = (t / 0.006).min(1.0);
+        // Crisp 3.5ms hammer attack + natural string decay + smooth pedal-like damper release.
+        let attack = (t / 0.0035).min(1.0);
         let sustain_decay = (-self.decay_rate * t).exp();
         let release = if t > self.duration_s {
-            (1.0 - (t - self.duration_s) / self.release_s).clamp(0.0, 1.0)
+            let r = (1.0 - (t - self.duration_s) / self.release_s).clamp(0.0, 1.0);
+            r * r
         } else {
             1.0
         };
@@ -84,21 +85,25 @@ impl PianoVoice {
             return 0.0;
         }
 
-        // Additive harmonic piano timbre (fundamental + 2nd..4th harmonics, anti-aliased).
+        // Acoustic piano harmonic profile: brighter harmonics decay faster, scaled by velocity.
         let p = self.phase;
+        let bright = 0.55 + 0.45 * self.velocity;
         let mut sig = p.sin();
         if self.freq_hz * 2.0 < nyquist {
-            sig += 0.38 * (2.0 * p).sin() * (-1.5 * t).exp();
+            sig += 0.45 * bright * (2.0 * p).sin() * (-1.8 * t).exp();
         }
         if self.freq_hz * 3.0 < nyquist {
-            sig += 0.16 * (3.0 * p).sin() * (-2.8 * t).exp();
+            sig += 0.22 * bright * (3.0 * p).sin() * (-3.4 * t).exp();
         }
         if self.freq_hz * 4.0 < nyquist {
-            sig += 0.07 * (4.0 * p).sin() * (-4.5 * t).exp();
+            sig += 0.11 * bright * (4.0 * p).sin() * (-5.5 * t).exp();
+        }
+        if self.freq_hz * 5.0 < nyquist {
+            sig += 0.05 * bright * (5.0 * p).sin() * (-8.5 * t).exp();
         }
 
         self.phase = (self.phase + TAU * self.freq_hz * dt) % TAU;
-        sig * env * 0.24
+        sig * env * 0.22
     }
 }
 

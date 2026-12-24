@@ -62,3 +62,4 @@
 - [x] Integrated Meta HTDemucs neural stem separation (`stem-splitter-core`) to isolate piano (`Stem::Other`) and strip vocals, drums, and bass
 - [x] Added piano-focused Basic Pitch tuning & post-processing (`src/transcription/refine.rs`: pitch-stability vocal rejection, harmonic overtone de-ghosting, weak bleed floor, stutter merge, 5-note chord cap)
 - [x] Added offline DSP piano-band fallback & verified live HTDemucs ONNX inference + model caching
+- [x] A/B calibrated transcription on real song (*Harum Manis — Tubuh Yang Padam Tersulut*): added neural `onset_peak` + waveform RMS/Goertzel spectral verification (`f0` & `2*f0`), sustain-split merging, sub-harmonic & overtone de-ghosting, and upgraded acoustic piano synth timbre

@@ -16,7 +16,7 @@ use basic_pitch::{BasicPitch, NoteParams, Posteriorgrams};
 use crate::audio::loader;
 use crate::transcription::isolate;
 use crate::transcription::refine::{
-    piano_note_params, refine_piano_notes, soft_piano_note_params, RawTranscribedNote,
+    piano_note_params, refine_piano_notes, soft_piano_note_params,
 };
 use crate::types::{AudioData, NoteEvent, PIANO_MAX_MIDI, PIANO_MIN_MIDI};
 
@@ -127,18 +127,6 @@ pub fn filter_and_sort_notes(notes: Vec<NoteEvent>) -> Vec<NoteEvent> {
     filtered
 }
 
-fn to_raw_note(note: &basic_pitch::NoteEvent) -> RawTranscribedNote {
-    let start_ms = (note.start_s.max(0.0) * 1000.0).round() as u64;
-    let end_ms = (note.end_s.max(0.0) * 1000.0).round() as u64;
-    RawTranscribedNote {
-        pitch: note.pitch,
-        start_time_ms: start_ms,
-        end_time_ms: end_ms.max(start_ms),
-        velocity: note.amplitude.clamp(0.0, 1.0),
-        pitch_bends: note.pitch_bends.clone(),
-    }
-}
-
 /// Wrapper around a Basic Pitch [`Backend`] that reports window-by-window progress.
 struct ProgressBackend<B: Backend> {
     inner: B,
@@ -178,7 +166,25 @@ where
         return Ok(Vec::new());
     }
 
-    let total_windows = window_count(resampled.len());
+    // Prepend 120ms of silence so notes starting right at t=0.000s produce a clean
+    // local maximum for Basic Pitch's onset peak-picker (`argrelmax` ignores frame 0).
+    const LEAD_PAD_MS: u64 = 120;
+    let lead_pad_samples = (TARGET_SAMPLE_RATE as u64 * LEAD_PAD_MS / 1000) as usize;
+    let mut padded_resampled = Vec::with_capacity(lead_pad_samples + resampled.len());
+    padded_resampled.resize(lead_pad_samples, 0.0_f32);
+    padded_resampled.extend_from_slice(&resampled);
+
+    let orig_pad_samples = (audio.sample_rate as u64 * LEAD_PAD_MS / 1000) as usize;
+    let mut padded_orig_samples = Vec::with_capacity(orig_pad_samples + audio.samples.len());
+    padded_orig_samples.resize(orig_pad_samples, 0.0_f32);
+    padded_orig_samples.extend_from_slice(&audio.samples);
+    let padded_audio = AudioData {
+        samples: padded_orig_samples,
+        sample_rate: audio.sample_rate,
+        duration_secs: audio.duration_secs + (LEAD_PAD_MS as f32 / 1000.0),
+    };
+
+    let total_windows = window_count(padded_resampled.len());
     let tract = TractBackend::new().context("failed to load bundled Basic Pitch ONNX model")?;
     let backend = ProgressBackend {
         inner: tract,
@@ -190,21 +196,27 @@ where
     let threads = thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
     let transcriber = BasicPitch::with_backend(backend).with_threads(threads);
 
-    // Run inference once, then decode using piano-tuned NoteParams.
+    // Run inference once, then decode using piano-tuned NoteParams and waveform verification.
     let strict_params: NoteParams = piano_note_params();
     let transcription = transcriber
-        .transcribe_with(&resampled, &strict_params)
+        .transcribe_with(&padded_resampled, &strict_params)
         .context("Basic Pitch inference failed")?;
 
-    let mut notes = refine_piano_notes(transcription.notes.iter().map(to_raw_note).collect());
+    let mut notes =
+        refine_piano_notes(&transcription.notes, &transcription.posteriorgrams, &padded_audio);
 
-    // If strict piano onset thresholds yielded nothing (e.g. very soft/ambient solo recording),
+    // If strict piano onset thresholds yielded nothing (e.g. pure sine wave or ultra-soft pad),
     // re-decode the already-computed posteriorgrams with gentler thresholds without re-running NN!
     if notes.is_empty() {
         let soft_raw = transcription
             .decode_notes(&soft_piano_note_params())
             .context("Basic Pitch fallback decode failed")?;
-        notes = refine_piano_notes(soft_raw.iter().map(to_raw_note).collect());
+        notes = refine_piano_notes(&soft_raw, &transcription.posteriorgrams, &padded_audio);
+    }
+
+    for n in &mut notes {
+        n.start_time_ms = n.start_time_ms.saturating_sub(LEAD_PAD_MS);
+        n.end_time_ms = n.end_time_ms.saturating_sub(LEAD_PAD_MS).max(n.start_time_ms);
     }
 
     progress(1.0);

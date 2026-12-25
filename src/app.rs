@@ -42,6 +42,9 @@ pub struct PianoTrainerApp {
     last_frame_time_s: Option<f64>,
     look_ahead_ms: f32,
     allow_semitone_tolerance: bool,
+    /// Output sound level (`0.0..=1.0`) for Demo Auto-Play piano playback.
+    output_volume: f32,
+    output_muted: bool,
     last_feedback: Option<LastFeedback>,
     piano_anim: PianoAnimState,
     transcription_rx: Option<mpsc::Receiver<TranscriptionEvent>>,
@@ -68,6 +71,8 @@ impl Default for PianoTrainerApp {
             last_frame_time_s: None,
             look_ahead_ms: DEFAULT_LOOK_AHEAD_MS,
             allow_semitone_tolerance: false,
+            output_volume: 1.0,
+            output_muted: false,
             last_feedback: None,
             piano_anim: PianoAnimState::default(),
             transcription_rx: None,
@@ -229,10 +234,17 @@ impl PianoTrainerApp {
         let wake_ctx = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_ctx.request_repaint());
 
+        let effective_vol = if self.output_muted {
+            0.0
+        } else {
+            self.output_volume
+        };
+
         match DemoPlaybackSession::start(
             self.raw_notes.clone(),
             self.raw_pedals.clone(),
             DEMO_LEAD_IN_MS,
+            effective_vol,
             Some(wake),
         ) {
             Ok(session) => {
@@ -411,6 +423,38 @@ impl PianoTrainerApp {
             }
         }
         self.last_feedback = None;
+    }
+
+    fn set_output_volume(&mut self, volume: f32) {
+        self.output_volume = volume.clamp(0.0, 1.0);
+        self.output_muted = self.output_volume <= 0.001;
+        let effective = if self.output_muted {
+            0.0
+        } else {
+            self.output_volume
+        };
+        if let Some(demo) = &self.demo_session {
+            demo.set_volume(effective);
+        }
+    }
+
+    fn toggle_output_mute(&mut self) {
+        if self.output_muted {
+            self.output_muted = false;
+            if self.output_volume <= 0.05 {
+                self.output_volume = 0.80;
+            }
+        } else {
+            self.output_muted = true;
+        }
+        let effective = if self.output_muted {
+            0.0
+        } else {
+            self.output_volume
+        };
+        if let Some(demo) = &self.demo_session {
+            demo.set_volume(effective);
+        }
     }
 
     fn tick_game_and_demo(&mut self, now_s: f64) {
@@ -638,7 +682,9 @@ impl eframe::App for PianoTrainerApp {
         let game_animating = self.mode == AppMode::Game && (self.game_running || is_demo);
         if game_animating || self.piano_anim.has_active_animations(now_s) {
             ctx.request_repaint();
-        } else if matches!(self.state, AppState::Practicing | AppState::Transcribing) {
+        } else if matches!(self.state, AppState::Practicing) {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else if matches!(self.state, AppState::Transcribing) {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
@@ -689,9 +735,18 @@ impl eframe::App for PianoTrainerApp {
                         total_ms,
                         is_demo_playing: is_demo,
                         notes: &self.raw_notes,
+                        volume: self.output_volume,
+                        muted: self.output_muted,
                     };
-                    if let Some(seek_ms) = draw_timeline_bar(ui, &timeline_view) {
+                    let tl_action = draw_timeline_bar(ui, &timeline_view);
+                    if let Some(seek_ms) = tl_action.seek_ms {
                         self.seek_to_ms(seek_ms, now_s);
+                    }
+                    if let Some(vol) = tl_action.set_volume {
+                        self.set_output_volume(vol);
+                    }
+                    if tl_action.toggle_mute {
+                        self.toggle_output_mute();
                     }
                     ui.add_space(6.0);
                 }
@@ -721,6 +776,12 @@ impl eframe::App for PianoTrainerApp {
                     .demo_session
                     .as_ref()
                     .map(DemoPlaybackSession::engine_label);
+                let mic_input_level = self
+                    .mic_session
+                    .as_ref()
+                    .map(MicSession::input_level)
+                    .unwrap_or(0.0);
+                let mic_active = self.mic_session.is_some();
                 let view = StatusBarView {
                     state: &self.state,
                     mode: self.mode,
@@ -732,6 +793,8 @@ impl eframe::App for PianoTrainerApp {
                     progress_steps,
                     completed,
                     last_feedback: self.last_feedback,
+                    mic_input_level,
+                    mic_active,
                     allow_semitone_tolerance: self.allow_semitone_tolerance,
                     score_scale: self.piano_anim.score_scale(now_s),
                 };

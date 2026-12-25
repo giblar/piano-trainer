@@ -349,12 +349,22 @@ fn draw_status_pill(
         });
 }
 
-/// Information passed to the scrubbable song timeline bar (garis + bulet).
+/// Information passed to the scrubbable song timeline bar (garis + bulet) + output volume control.
 pub struct TimelineView<'a> {
     pub current_ms: u64,
     pub total_ms: u64,
     pub is_demo_playing: bool,
     pub notes: &'a [NoteEvent],
+    pub volume: f32,
+    pub muted: bool,
+}
+
+/// User interactions returned from [`draw_timeline_bar`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TimelineAction {
+    pub seek_ms: Option<u64>,
+    pub set_volume: Option<f32>,
+    pub toggle_mute: bool,
 }
 
 /// Format milliseconds as `MM:SS`.
@@ -362,14 +372,155 @@ pub fn format_time_ms(ms: u64) -> String {
     format_duration(ms as f32 / 1000.0)
 }
 
-/// Draw a sleek interactive audio-player-style seek bar (horizontal track + draggable circular thumb)
-/// with subtle note-activity ticks and hover timestamp readout. Returns `Some(target_ms)` while
-/// the user clicks or drags the bar.
-pub fn draw_timeline_bar(ui: &mut Ui, view: &TimelineView<'_>) -> Option<u64> {
-    if view.total_ms == 0 {
-        return None;
+/// Draw a minimal vector speaker icon (clickable mute toggle) + sleek horizontal volume slider.
+fn draw_volume_control(ui: &mut Ui, volume: f32, muted: bool) -> (Option<f32>, bool) {
+    let mut set_volume = None;
+    let mut toggle_mute = false;
+    let effective = if muted { 0.0 } else { volume.clamp(0.0, 1.0) };
+
+    // 1. Minimal vector speaker button (click to mute / unmute)
+    let (icon_rect, icon_resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
+    if icon_resp.clicked() {
+        toggle_mute = true;
     }
-    let mut seek_target = None;
+    let icon_color = if muted || effective <= 0.001 {
+        theme::ERROR
+    } else if icon_resp.hovered() {
+        theme::ACCENT_HOVER
+    } else {
+        theme::TEXT
+    };
+    let p = ui.painter();
+    if icon_resp.hovered() {
+        p.rect_filled(icon_rect, Rounding::same(5.0), theme::SURFACE);
+    }
+    let cx = icon_rect.left() + 4.5;
+    let cy = icon_rect.center().y;
+    // Speaker body + cone
+    p.rect_filled(
+        Rect::from_min_max(Pos2::new(cx, cy - 2.5), Pos2::new(cx + 3.2, cy + 2.5)),
+        Rounding::same(1.0),
+        icon_color,
+    );
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(cx + 2.8, cy - 2.5),
+            Pos2::new(cx + 7.2, cy - 5.5),
+            Pos2::new(cx + 7.2, cy + 5.5),
+            Pos2::new(cx + 2.8, cy + 2.5),
+        ],
+        icon_color,
+        Stroke::NONE,
+    ));
+    if muted || effective <= 0.001 {
+        // Muted cross
+        let x0 = cx + 9.5;
+        p.line_segment(
+            [Pos2::new(x0, cy - 3.0), Pos2::new(x0 + 5.0, cy + 3.0)],
+            Stroke::new(1.5_f32, theme::ERROR),
+        );
+        p.line_segment(
+            [Pos2::new(x0, cy + 3.0), Pos2::new(x0 + 5.0, cy - 3.0)],
+            Stroke::new(1.5_f32, theme::ERROR),
+        );
+    } else {
+        // Sound wave bars proportional to volume level
+        let w_stroke = Stroke::new(1.4_f32, icon_color);
+        p.line_segment(
+            [Pos2::new(cx + 10.0, cy - 2.6), Pos2::new(cx + 10.0, cy + 2.6)],
+            w_stroke,
+        );
+        if effective > 0.45 {
+            p.line_segment(
+                [Pos2::new(cx + 13.0, cy - 4.6), Pos2::new(cx + 13.0, cy + 4.6)],
+                w_stroke,
+            );
+        }
+    }
+    icon_resp.on_hover_text(if muted { "Unmute audio" } else { "Mute audio" });
+
+    // 2. Interactive volume slider (matching timeline rail + circular thumb)
+    let (vol_rect, vol_resp) = ui.allocate_exact_size(Vec2::new(78.0, 22.0), Sense::click_and_drag());
+    let pad = 5.0_f32;
+    let left = vol_rect.left() + pad;
+    let right = (vol_rect.right() - pad).max(left + 1.0);
+    let width = right - left;
+    let mid_y = vol_rect.center().y;
+    let rail_h = 4.5_f32;
+
+    let mut display_vol = effective;
+    if let Some(pos) = vol_resp.interact_pointer_pos() {
+        if vol_resp.dragged() || vol_resp.clicked() {
+            let v = ((pos.x - left) / width).clamp(0.0, 1.0);
+            display_vol = v;
+            set_volume = Some(v);
+        }
+    }
+
+    let vp = ui.painter();
+    let rail = Rect::from_min_max(
+        Pos2::new(left, mid_y - rail_h * 0.5),
+        Pos2::new(right, mid_y + rail_h * 0.5),
+    );
+    vp.rect_filled(rail, Rounding::same(rail_h * 0.5), theme::SURFACE);
+
+    let accent = if muted || display_vol <= 0.001 {
+        theme::TEXT_MUTED
+    } else {
+        theme::SUCCESS
+    };
+    let knob_x = left + display_vol * width;
+    vp.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(left, mid_y - rail_h * 0.5),
+            Pos2::new(knob_x.max(left), mid_y + rail_h * 0.5),
+        ),
+        Rounding::same(rail_h * 0.5),
+        accent,
+    );
+
+    let active = vol_resp.hovered() || vol_resp.dragged();
+    let knob_r = if active { 6.5_f32 } else { 5.2_f32 };
+    let center = Pos2::new(knob_x, mid_y);
+    if active {
+        vp.circle_filled(
+            center,
+            knob_r + 3.5,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 60),
+        );
+    }
+    vp.circle_filled(center, knob_r, accent);
+    vp.circle_stroke(
+        center,
+        knob_r,
+        Stroke::new(1.5_f32, Color32::from_rgb(0xf4, 0xf6, 0xff)),
+    );
+    vol_resp.on_hover_text("Audio output volume");
+
+    // 3. Fixed-width monospace percentage readout
+    let pct = (display_vol * 100.0).round() as u32;
+    ui.allocate_ui_with_layout(
+        Vec2::new(34.0, 22.0),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.label(
+                RichText::new(format!("{pct}%"))
+                    .font(FontId::new(11.0, FontFamily::Monospace))
+                    .color(theme::TEXT_MUTED),
+            );
+        },
+    );
+
+    (set_volume, toggle_mute)
+}
+
+/// Draw a sleek interactive audio-player-style seek bar (horizontal track + draggable circular thumb)
+/// with subtle note-activity ticks, hover timestamp readout, and output audio volume control.
+pub fn draw_timeline_bar(ui: &mut Ui, view: &TimelineView<'_>) -> TimelineAction {
+    if view.total_ms == 0 {
+        return TimelineAction::default();
+    }
+    let mut action = TimelineAction::default();
     let total_f = view.total_ms.max(1) as f32;
     let progress = (view.current_ms as f32 / total_f).clamp(0.0, 1.0);
     let accent = if view.is_demo_playing {
@@ -385,7 +536,7 @@ pub fn draw_timeline_bar(ui: &mut Ui, view: &TimelineView<'_>) -> Option<u64> {
         .inner_margin(egui::Margin::symmetric(14.0, 6.0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.spacing_mut().item_spacing.x = 8.0;
 
                 ui.label(
                     RichText::new(format_time_ms(view.current_ms.min(view.total_ms)))
@@ -393,7 +544,8 @@ pub fn draw_timeline_bar(ui: &mut Ui, view: &TimelineView<'_>) -> Option<u64> {
                         .color(theme::TEXT),
                 );
 
-                let desired_w = (ui.available_width() - 52.0).max(120.0);
+                // Reserve space on the right for total duration + separator + volume control (~228px).
+                let desired_w = (ui.available_width() - 228.0).max(140.0);
                 let (rect, response) =
                     ui.allocate_exact_size(Vec2::new(desired_w, 22.0), Sense::click_and_drag());
 
@@ -410,7 +562,7 @@ pub fn draw_timeline_bar(ui: &mut Ui, view: &TimelineView<'_>) -> Option<u64> {
                     let frac = ((pos.x - rail_left) / rail_w).clamp(0.0, 1.0);
                     if response.dragged() || response.clicked() {
                         display_frac = frac;
-                        seek_target = Some((frac * total_f).round() as u64);
+                        action.seek_ms = Some((frac * total_f).round() as u64);
                     }
                 }
                 if response.hovered() || response.dragged() {
@@ -505,10 +657,59 @@ pub fn draw_timeline_bar(ui: &mut Ui, view: &TimelineView<'_>) -> Option<u64> {
                         .font(FontId::new(12.0, FontFamily::Monospace))
                         .color(theme::TEXT_MUTED),
                 );
+
+                ui.separator();
+
+                let (vol, mute) = draw_volume_control(ui, view.volume, view.muted);
+                action.set_volume = vol;
+                action.toggle_mute = mute;
             });
         });
 
-    seek_target
+    action
+}
+
+/// Draw a compact real-time microphone input level meter (`0.0..=1.0`, green -> amber -> red)
+/// with a subtle trigger-threshold tick so the user can see live mic signal strength.
+fn draw_mic_level_meter(ui: &mut Ui, level: f32, active: bool) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(66.0, 10.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(4.0), theme::SURFACE);
+    p.rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0_f32, theme::BORDER));
+
+    let lvl = if active { level.clamp(0.0, 1.0) } else { 0.0 };
+    if lvl > 0.01 {
+        let inner = rect.shrink(1.5);
+        let fill_w = inner.width() * lvl;
+        let fill_color = if lvl >= 0.85 {
+            theme::ERROR
+        } else if lvl >= 0.62 {
+            theme::MISSED
+        } else {
+            theme::SUCCESS
+        };
+        let fill_rect = Rect::from_min_size(inner.min, Vec2::new(fill_w.max(3.0), inner.height()));
+        p.rect_filled(fill_rect, Rounding::same(2.5), fill_color);
+    }
+
+    // Subtle vertical reference mark at default pitch-detection RMS threshold (~0.32 on -54..0 dB scale).
+    let thresh_x = rect.left() + rect.width() * 0.32;
+    p.line_segment(
+        [
+            Pos2::new(thresh_x, rect.top() + 1.0),
+            Pos2::new(thresh_x, rect.bottom() - 1.0),
+        ],
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(0xc0, 0xca, 0xf5, 90),
+        ),
+    );
+
+    resp.on_hover_text(if active {
+        format!("Mic input level: {:.0}%", lvl * 100.0)
+    } else {
+        "Mic input level (active while listening)".to_string()
+    });
 }
 
 /// Information passed to the bottom status bar.
@@ -523,6 +724,8 @@ pub struct StatusBarView<'a> {
     pub progress_steps: usize,
     pub completed: bool,
     pub last_feedback: Option<LastFeedback>,
+    pub mic_input_level: f32,
+    pub mic_active: bool,
     pub allow_semitone_tolerance: bool,
     pub score_scale: f32,
 }
@@ -712,6 +915,8 @@ pub fn draw_status_bar(ui: &mut Ui, view: &StatusBarView<'_>) -> StatusBarAction
                                         .color(theme::TEXT_MUTED),
                                 );
                             }
+                            ui.add_space(6.0);
+                            draw_mic_level_meter(ui, view.mic_input_level, view.mic_active);
                         }
                     });
 

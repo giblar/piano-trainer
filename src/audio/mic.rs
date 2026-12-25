@@ -12,6 +12,7 @@
 //! - Linux (default): pure-Rust native PulseAudio/PipeWire-Pulse client (`pulseaudio` crate).
 //! - Windows/macOS (or Linux with `--features cpal-alsa`): `cpal`.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -33,12 +34,33 @@ pub enum MicEvent {
 
 type PcmChunk = (Vec<f32>, u64);
 
+/// Convert linear PCM RMS (`0.0..=1.0`) to a perceptual `0.0..=1.0` meter level (`-54 dB..0 dB`).
+pub fn rms_to_meter_level(rms: f32) -> f32 {
+    if !rms.is_finite() || rms <= 1e-5 {
+        return 0.0;
+    }
+    let db = 20.0 * rms.log10();
+    ((db + 54.0) / 54.0).clamp(0.0, 1.0)
+}
+
+fn chunk_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f32 = samples
+        .iter()
+        .map(|&s| if s.is_finite() { s * s } else { 0.0 })
+        .sum();
+    (sum_sq / samples.len() as f32).sqrt()
+}
+
 /// Active microphone capture handle. Dropping this struct cleanly stops and
 /// releases the microphone stream and joins the pitch-detection thread.
 pub struct MicSession {
     backend: Option<BackendHandle>,
     worker: Option<JoinHandle<()>>,
     sample_rate: u32,
+    input_level_bits: Arc<AtomicU32>,
 }
 
 impl Drop for MicSession {
@@ -67,11 +89,24 @@ impl MicSession {
             start_backend(&config, pcm_tx, event_tx.clone(), wake_ui.clone())?;
         config.sample_rate = sample_rate;
 
+        let input_level_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let level_writer = Arc::clone(&input_level_bits);
+
         let worker = thread::Builder::new()
             .name("pitch-detector".to_string())
             .spawn(move || {
                 let mut detector = RealtimePitchDetector::new(config);
+                let mut smoothed_level = 0.0_f32;
                 while let Ok((samples, timestamp_ms)) = pcm_rx.recv() {
+                    let raw_level = rms_to_meter_level(chunk_rms(&samples));
+                    // Fast attack, smooth decay for responsive DAW-style level metering.
+                    smoothed_level = if raw_level > smoothed_level {
+                        raw_level
+                    } else {
+                        smoothed_level * 0.72 + raw_level * 0.28
+                    };
+                    level_writer.store(smoothed_level.to_bits(), Ordering::Relaxed);
+
                     let notes = detector.push_samples(&samples, timestamp_ms);
                     let emitted = !notes.is_empty();
                     for note in notes {
@@ -92,9 +127,15 @@ impl MicSession {
                 backend: Some(backend),
                 worker: Some(worker),
                 sample_rate,
+                input_level_bits,
             },
             event_rx,
         ))
+    }
+
+    /// Current smoothed microphone input level in `0.0..=1.0` (`-54 dB..0 dB`).
+    pub fn input_level(&self) -> f32 {
+        f32::from_bits(self.input_level_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
     }
 
     /// Sample rate currently used by the microphone stream.
@@ -306,6 +347,15 @@ fn start_backend(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn rms_to_meter_level_maps_silence_mid_and_full_scale() {
+        assert_eq!(rms_to_meter_level(0.0), 0.0);
+        assert_eq!(rms_to_meter_level(-0.1), 0.0);
+        let mid = rms_to_meter_level(0.05);
+        assert!(mid > 0.45 && mid < 0.65, "mid={mid}");
+        assert!((rms_to_meter_level(1.0) - 1.0).abs() < 1e-5);
+    }
 
     #[test]
     fn mic_session_handles_start_and_stop_without_panic() {

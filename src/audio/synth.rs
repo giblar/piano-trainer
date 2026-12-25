@@ -10,7 +10,7 @@ use std::f32::consts::TAU;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
@@ -418,6 +418,8 @@ pub struct SongSynth {
     sample_rate: u32,
     current_sample: i64,
     end_sample: i64,
+    target_gain: f32,
+    current_gain: f32,
 }
 
 impl SongSynth {
@@ -482,6 +484,8 @@ impl SongSynth {
             sample_rate: sr,
             current_sample,
             end_sample,
+            target_gain: 1.0,
+            current_gain: 1.0,
         })
     }
 
@@ -509,7 +513,20 @@ impl SongSynth {
             sample_rate: sr,
             current_sample,
             end_sample,
+            target_gain: 1.0,
+            current_gain: 1.0,
         }
+    }
+
+    /// Set output volume level in `0.0..=1.0` (ramped smoothly per sample to avoid clicks).
+    pub fn set_volume(&mut self, volume: f32) {
+        let v = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        // Perceptual quadratic-ish curve so 50% feels naturally half as loud.
+        self.target_gain = v * v.sqrt();
     }
 
     /// Human-readable name of the active piano sound engine.
@@ -636,8 +653,9 @@ impl SongSynth {
                     synth.render(l_slice, r_slice);
 
                     for (l, r) in l_slice.iter_mut().zip(r_slice.iter_mut()) {
-                        *l = soft_limit(*l);
-                        *r = soft_limit(*r);
+                        self.current_gain += (self.target_gain - self.current_gain) * 0.004;
+                        *l = soft_limit(*l * self.current_gain);
+                        *r = soft_limit(*r * self.current_gain);
                     }
 
                     self.current_sample += chunk as i64;
@@ -665,7 +683,8 @@ impl SongSynth {
                     for v in voices.iter_mut() {
                         mix += v.next_sample(dt, nyquist);
                     }
-                    let sample = mix.tanh();
+                    self.current_gain += (self.target_gain - self.current_gain) * 0.004;
+                    let sample = (mix * self.current_gain).tanh();
                     left[i] = sample;
                     right[i] = sample;
                     self.current_sample += 1;
@@ -697,6 +716,7 @@ pub struct DemoPlaybackSession {
     synth: Arc<Mutex<SongSynth>>,
     song_time_ms: Arc<AtomicI64>,
     finished: Arc<AtomicBool>,
+    volume_bits: Arc<AtomicU32>,
     engine_label: String,
 }
 
@@ -706,18 +726,23 @@ impl DemoPlaybackSession {
         notes: Vec<NoteEvent>,
         pedals: Vec<PedalEvent>,
         lead_in_ms: i64,
+        initial_volume: f32,
         wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self> {
         let initial_ms = initial_song_time_ms(&notes, lead_in_ms);
         let song_time_ms = Arc::new(AtomicI64::new(initial_ms));
         let finished = Arc::new(AtomicBool::new(false));
+        let clamped_vol = initial_volume.clamp(0.0, 1.0);
+        let volume_bits = Arc::new(AtomicU32::new(clamped_vol.to_bits()));
 
         let (backend, synth, engine_label) = start_playback_backend(
             notes,
             pedals,
             lead_in_ms,
+            clamped_vol,
             Arc::clone(&song_time_ms),
             Arc::clone(&finished),
+            Arc::clone(&volume_bits),
             wake_ui,
         )?;
 
@@ -726,8 +751,19 @@ impl DemoPlaybackSession {
             synth,
             song_time_ms,
             finished,
+            volume_bits,
             engine_label,
         })
+    }
+
+    /// Update live Demo playback output volume (`0.0..=1.0`, smoothed click-free on audio thread).
+    pub fn set_volume(&self, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.volume_bits.store(clamped.to_bits(), Ordering::Relaxed);
     }
 
     /// Seek live Demo playback immediately to `target_ms`.
@@ -774,12 +810,15 @@ impl Drop for PlaybackBackendHandle {
 }
 
 #[cfg(all(target_os = "linux", not(feature = "cpal-alsa")))]
+#[allow(clippy::too_many_arguments)]
 fn start_playback_backend(
     notes: Vec<NoteEvent>,
     pedals: Vec<PedalEvent>,
     lead_in_ms: i64,
+    initial_volume: f32,
     song_time_ms: Arc<AtomicI64>,
     finished: Arc<AtomicBool>,
+    volume_bits: Arc<AtomicU32>,
     wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<(PlaybackBackendHandle, Arc<Mutex<SongSynth>>, String)> {
     use futures_executor::block_on;
@@ -841,7 +880,8 @@ fn start_playback_backend(
         ..Default::default()
     };
 
-    let song_synth = SongSynth::with_pedals(notes, pedals, sample_rate, lead_in_ms);
+    let mut song_synth = SongSynth::with_pedals(notes, pedals, sample_rate, lead_in_ms);
+    song_synth.set_volume(initial_volume);
     let label = song_synth.engine_label().to_string();
     let synth = Arc::new(Mutex::new(song_synth));
     let synth_cb = Arc::clone(&synth);
@@ -858,7 +898,9 @@ fn start_playback_backend(
         }
         let mut left = vec![0.0_f32; n_frames];
         let mut right = vec![0.0_f32; n_frames];
+        let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
         let done = if let Ok(mut s) = synth_cb.lock() {
+            s.set_volume(vol);
             let done = s.render_stereo(&mut left, &mut right);
             song_time_ms.store(s.song_time_ms(), Ordering::Relaxed);
             done
@@ -905,12 +947,15 @@ struct PlaybackBackendHandle {
 }
 
 #[cfg(any(not(target_os = "linux"), feature = "cpal-alsa"))]
+#[allow(clippy::too_many_arguments)]
 fn start_playback_backend(
     notes: Vec<NoteEvent>,
     pedals: Vec<PedalEvent>,
     lead_in_ms: i64,
+    initial_volume: f32,
     song_time_ms: Arc<AtomicI64>,
     finished: Arc<AtomicBool>,
+    volume_bits: Arc<AtomicU32>,
     wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<(PlaybackBackendHandle, Arc<Mutex<SongSynth>>, String)> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -925,7 +970,8 @@ fn start_playback_backend(
 
     let sample_rate = supported.sample_rate().0;
     let channels = supported.channels() as usize;
-    let song_synth = SongSynth::with_pedals(notes, pedals, sample_rate, lead_in_ms);
+    let mut song_synth = SongSynth::with_pedals(notes, pedals, sample_rate, lead_in_ms);
+    song_synth.set_volume(initial_volume);
     let label = song_synth.engine_label().to_string();
     let synth = Arc::new(Mutex::new(song_synth));
     let stream_config: cpal::StreamConfig = supported.clone().into();
@@ -938,6 +984,7 @@ fn start_playback_backend(
             let synth_c = Arc::clone(&synth);
             let time_c = Arc::clone(&song_time_ms);
             let fin_c = Arc::clone(&finished);
+            let vol_c = Arc::clone(&volume_bits);
             let wake_c = wake_ui.clone();
             device.build_output_stream(
                 &stream_config,
@@ -947,7 +994,9 @@ fn start_playback_backend(
                     let mut left = vec![0.0_f32; frames];
                     let mut right = vec![0.0_f32; frames];
                     if !fin_c.load(Ordering::Relaxed) {
+                        let vol = f32::from_bits(vol_c.load(Ordering::Relaxed));
                         if let Ok(mut s) = synth_c.lock() {
+                            s.set_volume(vol);
                             let done = s.render_stereo(&mut left, &mut right);
                             time_c.store(s.song_time_ms(), Ordering::Relaxed);
                             if done {
@@ -981,6 +1030,7 @@ fn start_playback_backend(
             let synth_c = Arc::clone(&synth);
             let time_c = Arc::clone(&song_time_ms);
             let fin_c = Arc::clone(&finished);
+            let vol_c = Arc::clone(&volume_bits);
             let wake_c = wake_ui.clone();
             device.build_output_stream(
                 &stream_config,
@@ -990,7 +1040,9 @@ fn start_playback_backend(
                     let mut left = vec![0.0_f32; frames];
                     let mut right = vec![0.0_f32; frames];
                     if !fin_c.load(Ordering::Relaxed) {
+                        let vol = f32::from_bits(vol_c.load(Ordering::Relaxed));
                         if let Ok(mut s) = synth_c.lock() {
+                            s.set_volume(vol);
                             let done = s.render_stereo(&mut left, &mut right);
                             time_c.store(s.song_time_ms(), Ordering::Relaxed);
                             if done {
@@ -1136,6 +1188,33 @@ mod tests {
     }
 
     #[test]
+    fn song_synth_volume_scales_and_mutes_cleanly() {
+        let notes = vec![NoteEvent {
+            pitch: 69,
+            start_time_ms: 0,
+            end_time_ms: 600,
+            velocity: 0.9,
+        }];
+        let mut loud = SongSynth::new(notes.clone(), 48_000, 0);
+        loud.set_volume(1.0);
+        let mut loud_buf = vec![0.0_f32; 4800];
+        loud.render_samples(&mut loud_buf);
+        let loud_peak = loud_buf.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+
+        let mut muted = SongSynth::new(notes, 48_000, 0);
+        muted.set_volume(0.0);
+        // Let the smooth ramp settle (~25ms), then verify silence.
+        let mut ramp = vec![0.0_f32; 2400];
+        muted.render_samples(&mut ramp);
+        let mut silent_buf = vec![0.0_f32; 2400];
+        muted.render_samples(&mut silent_buf);
+        let silent_peak = silent_buf.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+
+        assert!(loud_peak > 0.05, "loud_peak={loud_peak}");
+        assert!(silent_peak < 1e-4, "silent_peak={silent_peak}");
+    }
+
+    #[test]
     fn demo_playback_session_starts_and_stops_without_panic() {
         let notes = vec![NoteEvent {
             pitch: 60,
@@ -1143,7 +1222,7 @@ mod tests {
             end_time_ms: 200,
             velocity: 0.5,
         }];
-        match DemoPlaybackSession::start(notes, Vec::new(), 100, None) {
+        match DemoPlaybackSession::start(notes, Vec::new(), 100, 0.8, None) {
             Ok(session) => {
                 std::thread::sleep(Duration::from_millis(30));
                 drop(session);

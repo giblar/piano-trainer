@@ -15,8 +15,9 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::TensorRef;
 
+use crate::audio::synth::midi_to_hz;
 use crate::transcription::basic_pitch::resample_mono;
-use crate::transcription::refine::track_reference_rms;
+use crate::transcription::refine::{goertzel_peak_mag, track_reference_rms};
 use crate::types::{AudioData, NoteEvent, PIANO_MIN_MIDI};
 
 /// Official CC-BY 4.0 ONNX conversion of ByteDance's High-Resolution Piano Transcription model.
@@ -65,12 +66,12 @@ pub struct PianoOnnxConfig {
 impl Default for PianoOnnxConfig {
     fn default() -> Self {
         Self {
-            onset_threshold: 0.35,
+            onset_threshold: 0.36,
             offset_threshold: 0.30,
-            frame_threshold: 0.12,
+            frame_threshold: 0.14,
             pedal_offset_threshold: 0.22,
-            min_velocity: 0.14,
-            min_duration_ms: 40,
+            min_velocity: 0.16,
+            min_duration_ms: 45,
             min_local_rms_ratio: 0.035,
         }
     }
@@ -348,11 +349,174 @@ where
 
     // Reject room-noise / footsteps / chair-squeak hallucinations in near-silent sections.
     notes = filter_silent_notes(notes, audio, config.min_local_rms_ratio);
+    // Merge phantom same-pitch re-triggers caused by stem-separation vocal mask pumping
+    // (preserving genuine piano re-strikes backed by a real acoustic energy attack jump).
+    notes = merge_mask_pump_stutters(notes, audio);
 
     notes.sort_by_key(|n| (n.start_time_ms, n.pitch));
     on_progress("Piano transcription complete", 1.0);
 
     Ok(PianoTranscriptionResult { notes, pedals })
+}
+
+/// Merge false same-pitch re-triggers created when vocal separation causes brief amplitude
+/// ripples inside a sustained piano chord, and drop ultra-short low-velocity micro-blips.
+///
+/// Genuine piano re-strikes (repeated chords, tremolos, arpeggios) show a clear acoustic
+/// energy rise at `f0` across the onset boundary and are preserved cleanly.
+pub fn merge_mask_pump_stutters(mut notes: Vec<NoteEvent>, audio: &AudioData) -> Vec<NoteEvent> {
+    if notes.is_empty() {
+        return notes;
+    }
+    notes.sort_by_key(|n| (n.start_time_ms, n.pitch));
+
+    let sr = audio.sample_rate as f32;
+    let has_audio = !audio.samples.is_empty() && audio.sample_rate >= 8_000;
+
+    let mut merged: Vec<NoteEvent> = Vec::with_capacity(notes.len());
+    for note in notes {
+        let dur_ms = note.end_time_ms.saturating_sub(note.start_time_ms);
+        // Drop isolated ultra-short micro-blips (< 65ms) unless struck crisply forte.
+        if dur_ms < 65 && note.velocity < 0.62 {
+            continue;
+        }
+
+        let mut merged_into_prev = false;
+        if let Some(prev) = merged
+            .iter_mut()
+            .rev()
+            .take(18)
+            .find(|p| p.pitch == note.pitch)
+        {
+            let gap_ms = note.start_time_ms.saturating_sub(prev.end_time_ms);
+            let ioi_ms = note.start_time_ms.saturating_sub(prev.start_time_ms);
+
+            // Only examine near-touching same-pitch continuations (gap <= 45ms).
+            if gap_ms <= 45 {
+                let attack_ratio = if has_audio {
+                    measure_f0_attack_ratio(audio, sr, note.pitch, note.start_time_ms)
+                } else {
+                    1.0
+                };
+
+                // A genuine piano re-strike either shows a crisp narrowband attack jump (>= 1.35x)
+                // or is a full musical beat re-strike (>= 320ms IOI, >= 240ms sustained, vel >= 0.42).
+                let is_real_restrike = (attack_ratio >= 1.35 && ioi_ms >= 150)
+                    || (ioi_ms >= 320 && dur_ms >= 240 && note.velocity >= 0.42);
+
+                if !is_real_restrike
+                    && (ioi_ms < 230 || (dur_ms < 210 && note.velocity <= prev.velocity * 0.92))
+                {
+                    prev.end_time_ms = prev.end_time_ms.max(note.end_time_ms);
+                    prev.velocity = prev.velocity.max(note.velocity);
+                    merged_into_prev = true;
+                }
+            }
+        }
+
+        if !merged_into_prev {
+            merged.push(note);
+        }
+    }
+
+    merged
+}
+
+/// Ratio of narrowband `f0` energy right after `onset_ms` (`[0..75ms]`) vs right before (`[-75..-5ms]`).
+fn measure_f0_attack_ratio(audio: &AudioData, sr: f32, pitch: u8, onset_ms: u64) -> f32 {
+    let f0 = midi_to_hz(pitch);
+    let n = audio.samples.len();
+    let idx = ((onset_ms as f64 / 1000.0) * sr as f64) as usize;
+    let win = ((0.075 * sr) as usize).max(64);
+
+    let pre_end = idx.saturating_sub(((0.005 * sr) as usize).min(idx)).min(n);
+    let pre_start = pre_end.saturating_sub(win);
+    let post_start = idx.min(n);
+    let post_end = (post_start + win).min(n);
+
+    if pre_end.saturating_sub(pre_start) < 32 || post_end.saturating_sub(post_start) < 32 {
+        return 2.0;
+    }
+
+    let mag_pre = goertzel_peak_mag(&audio.samples[pre_start..pre_end], sr, f0);
+    let mag_post = goertzel_peak_mag(&audio.samples[post_start..post_end], sr, f0);
+    if mag_pre < 1e-4 {
+        2.0
+    } else {
+        mag_post / mag_pre
+    }
+}
+
+/// Reject residual vocal-melody bleed notes by comparing narrowband `f0` energy in the
+/// isolated piano stem (`Stem::Other`) against the time-aligned `Stem::Vocals` stem.
+///
+/// Only drops notes where the vocal stem strongly dominates the piano stem at that exact
+/// pitch (checking ±25 cents for singing vibrato), preserving real piano chords even under
+/// loud lead vocals.
+pub fn filter_vocal_bleed(
+    notes: Vec<NoteEvent>,
+    piano_audio: &AudioData,
+    vocals_audio: Option<&AudioData>,
+) -> Vec<NoteEvent> {
+    let Some(vocals) = vocals_audio else {
+        return notes;
+    };
+    if notes.is_empty()
+        || piano_audio.samples.is_empty()
+        || vocals.samples.is_empty()
+        || piano_audio.sample_rate == 0
+        || vocals.sample_rate == 0
+    {
+        return notes;
+    }
+
+    let p_sr = piano_audio.sample_rate as f32;
+    let v_sr = vocals.sample_rate as f32;
+
+    notes
+        .into_iter()
+        .filter(|n| {
+            let f0 = midi_to_hz(n.pitch);
+            // Singing voice fundamentals sit in ~80–1250 Hz (E2–D#6).
+            if !(75.0..=1250.0).contains(&f0) {
+                return true;
+            }
+
+            let probe_ms = n.end_time_ms.saturating_sub(n.start_time_ms).clamp(70, 150);
+            let p0 = ((n.start_time_ms as f64 / 1000.0) * p_sr as f64) as usize;
+            let p1 = (((n.start_time_ms + probe_ms) as f64 / 1000.0) * p_sr as f64) as usize;
+            let p_len = piano_audio.samples.len();
+            let p_seg = &piano_audio.samples[p0.min(p_len)..p1.min(p_len).max(p0.min(p_len))];
+
+            let v0 = ((n.start_time_ms as f64 / 1000.0) * v_sr as f64) as usize;
+            let v1 = (((n.start_time_ms + probe_ms) as f64 / 1000.0) * v_sr as f64) as usize;
+            let v_len = vocals.samples.len();
+            let v_seg = &vocals.samples[v0.min(v_len)..v1.min(v_len).max(v0.min(v_len))];
+
+            if p_seg.len() < 32 || v_seg.len() < 32 {
+                return true;
+            }
+
+            let mag_piano = goertzel_peak_mag(p_seg, p_sr, f0);
+            let mag_vocals = goertzel_peak_mag(v_seg, v_sr, f0)
+                .max(goertzel_peak_mag(v_seg, v_sr, f0 * 0.985))
+                .max(goertzel_peak_mag(v_seg, v_sr, f0 * 1.015));
+
+            if mag_vocals < 0.008 {
+                return true;
+            }
+
+            // Overwhelming vocal dominance at this pitch -> vocal bleed.
+            if mag_vocals > mag_piano * 1.85 {
+                return false;
+            }
+            // Clear vocal dominance without a strong piano hammer strike -> vocal bleed.
+            if mag_vocals > mag_piano * 1.25 && n.velocity < 0.58 {
+                return false;
+            }
+            true
+        })
+        .collect()
 }
 
 /// Drop candidate notes whose local onset window RMS is below `min_local_rms_ratio` of the
@@ -795,6 +959,60 @@ mod tests {
         let kept = filter_silent_notes(notes, &audio, 0.035);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].pitch, 69);
+    }
+
+    #[test]
+    fn merge_mask_pump_stutters_merges_weak_dips_and_drops_micro_blips() {
+        // Steady sustained C4 tone (no fresh hammer jump at 510ms).
+        let sr = 44_100u32;
+        let samples: Vec<f32> = (0..sr as usize)
+            .map(|i| 0.25 * (std::f32::consts::TAU * 261.63 * (i as f32 / sr as f32)).sin())
+            .collect();
+        let audio = AudioData {
+            samples,
+            sample_rate: sr,
+            duration_secs: 1.0,
+        };
+        let notes = vec![
+            NoteEvent { pitch: 60, start_time_ms: 100, end_time_ms: 500, velocity: 0.60 },
+            NoteEvent { pitch: 60, start_time_ms: 510, end_time_ms: 650, velocity: 0.38 }, // mask dip stutter!
+            NoteEvent { pitch: 31, start_time_ms: 700, end_time_ms: 742, velocity: 0.45 }, // 42ms micro-blip!
+            NoteEvent { pitch: 60, start_time_ms: 1700, end_time_ms: 3300, velocity: 0.58 }, // real chord beat re-strike!
+        ];
+
+        let merged = merge_mask_pump_stutters(notes, &audio);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].pitch, 60);
+        assert_eq!(merged[0].start_time_ms, 100);
+        assert_eq!(merged[0].end_time_ms, 650);
+        assert_eq!(merged[1].start_time_ms, 1700);
+        assert_eq!(merged[1].end_time_ms, 3300);
+    }
+
+    #[test]
+    fn filter_vocal_bleed_rejects_vocal_leak_but_keeps_real_piano_notes() {
+        let sr = 44_100u32;
+        let n = sr as usize;
+        let t = |i: usize| i as f32 / sr as f32;
+        let piano_samples: Vec<f32> = (0..n)
+            .map(|i| {
+                0.30 * (std::f32::consts::TAU * 261.63 * t(i)).sin()
+                    + 0.04 * (std::f32::consts::TAU * 440.0 * t(i)).sin()
+            })
+            .collect();
+        let vocal_samples: Vec<f32> = (0..n)
+            .map(|i| 0.40 * (std::f32::consts::TAU * 440.0 * t(i)).sin())
+            .collect();
+        let piano_audio = AudioData { samples: piano_samples, sample_rate: sr, duration_secs: 1.0 };
+        let vocals_audio = AudioData { samples: vocal_samples, sample_rate: sr, duration_secs: 1.0 };
+
+        let notes = vec![
+            NoteEvent { pitch: 60, start_time_ms: 100, end_time_ms: 600, velocity: 0.70 },
+            NoteEvent { pitch: 69, start_time_ms: 100, end_time_ms: 600, velocity: 0.45 },
+        ];
+        let filtered = filter_vocal_bleed(notes, &piano_audio, Some(&vocals_audio));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].pitch, 60);
     }
 
     #[test]

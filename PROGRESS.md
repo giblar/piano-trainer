@@ -70,3 +70,10 @@
 - [x] Integrated ByteDance High-Resolution Piano Transcription ONNX (`src/transcription/piano_onnx.rs`, Kong et al. 2021, MAESTRO note F1 = 96.77%, CC-BY 4.0) via existing `ort` runtime with auto-caching, 50% overlap deframing, sub-frame onset/offset regression, sustain pedal detection, and silence RMS gating
 - [x] Wired full pipeline: HTDemucs AI Piano Isolation -> ByteDance High-Res Piano AI (with automatic Basic Pitch + waveform verification offline fallback) -> Yamaha Grand Piano SF2 Demo playback with real sustain pedals
 - [x] A/B ear-verified on full *Harum Manis* (intro solo piano, full-band verse, roaring bowed-violin climax, and quiet solo outro) and added unit + live round-trip tests
+
+## Phase 12: Precision Accuracy Polish (Sheet-Music Calibrated) & Timeline Seek Bar
+- [x] Kept superior 4-stem HTDemucs (`Stem::Other`) piano fidelity and extended `isolate_piano_stem` (`src/transcription/isolate.rs`) to also return time-aligned `Stem::Vocals` from the same single forward pass (zero extra inference time)
+- [x] Added acoustic-verified **Mask-Pump Stutter Merger** (`merge_mask_pump_stutters` in `src/transcription/piano_onnx.rs`) measuring narrowband `f0` attack jumps across onset boundaries to merge vocal-separation amplitude-dip re-triggers and remove <65ms micro-blips while preserving real repeated chords & tremolos
+- [x] Added precision **Cross-Stem Vocal-Bleed Filter** (`filter_vocal_bleed`) comparing `Stem::Other` vs ±25-cent vibrato `Stem::Vocals` energy to reject leaked vocal melody notes without touching real piano chords
+- [x] Added custom scrubbable **Timeline Seek Bar** (`draw_timeline_bar` in `src/ui/status.rs`: horizontal track + piano-activity tick marks + draggable circular knob + hover timestamp badge + `MM:SS / MM:SS` readout) wired across Demo (`SongSynth::seek_ms` with full voice+reverb reset & pedal sync), Game Mode (`GameEngine::seek_to_ms`), and Practice Mode (`NoteComparator::seek_to_ms`)
+- [x] Calibrated & A/B verified against both *Harum Manis — Tubuh Yang Padam Tersulut* and *Bruno Mars — When I Was Your Man* (with official 6-page sheet music ground truth)

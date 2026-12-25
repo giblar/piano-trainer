@@ -308,6 +308,54 @@ impl NoteComparator {
         self.last_hit = None;
         self.last_wrong = None;
     }
+
+    /// Timestamp (ms) of the currently active step (or song end if completed).
+    pub fn current_time_ms(&self) -> u64 {
+        if let Some(step) = self.current_step() {
+            step.start_time_ms()
+        } else {
+            self.song_duration_ms()
+        }
+    }
+
+    /// Total song length (ms) covered by all steps.
+    pub fn song_duration_ms(&self) -> u64 {
+        self.steps
+            .iter()
+            .flat_map(|s| s.notes.iter())
+            .map(|pn| pn.target.end_time_ms.max(pn.target.start_time_ms + 120))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Jump Practice Mode to the first step at or after `target_ms`, restoring later steps to Pending.
+    pub fn seek_to_ms(&mut self, target_ms: u64) {
+        if self.steps.is_empty() {
+            return;
+        }
+        let idx = self
+            .steps
+            .iter()
+            .position(|s| s.start_time_ms() >= target_ms)
+            .unwrap_or(self.steps.len().saturating_sub(1));
+
+        let mut hits = 0usize;
+        for (i, step) in self.steps.iter_mut().enumerate() {
+            if i < idx {
+                if step.status() == NoteStatus::Hit {
+                    hits += 1;
+                } else {
+                    step.set_status(NoteStatus::Missed);
+                }
+            } else {
+                step.set_status(NoteStatus::Pending);
+            }
+        }
+        self.current_step = idx;
+        self.hits = hits;
+        self.last_hit = None;
+        self.last_wrong = None;
+    }
 }
 
 /// Group time-sorted notes into single-note or chord steps using `chord_window_ms`.
@@ -509,5 +557,21 @@ mod tests {
         ));
         assert!(cmp.is_completed());
         assert_eq!(cmp.hits(), 2);
+    }
+
+    #[test]
+    fn comparator_seek_to_ms_jumps_forward_and_rewinds_steps() {
+        let notes = vec![note(60, 1000), note(64, 2000), note(67, 3000)];
+        let mut cmp = NoteComparator::new(notes, ComparatorConfig::default());
+
+        cmp.seek_to_ms(2000);
+        assert_eq!(cmp.current_step_index(), 1);
+        assert_eq!(cmp.current_time_ms(), 2000);
+        assert_eq!(cmp.current_target_pitches(), vec![64]);
+
+        cmp.seek_to_ms(0);
+        assert_eq!(cmp.current_step_index(), 0);
+        assert_eq!(cmp.current_time_ms(), 1000);
+        assert_eq!(cmp.steps()[0].status(), NoteStatus::Pending);
     }
 }

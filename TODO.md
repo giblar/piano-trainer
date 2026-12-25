@@ -1,5 +1,11 @@
 # TODO
 
+## Completed: Phase 12 — Sheet-Music-Calibrated Accuracy Polish & Timeline Seek Bar
+- [x] Extend 4-stem HTDemucs (`src/transcription/isolate.rs`) to extract both `Stem::Other` and `Stem::Vocals` in one forward pass with matched gain scaling
+- [x] Implement `merge_mask_pump_stutters` & `filter_vocal_bleed` in `src/transcription/piano_onnx.rs` calibrated against *When I Was Your Man* sheet music & *Harum Manis*
+- [x] Implement `SongSynth::seek_ms` / `DemoPlaybackSession::seek_ms` (full voice + reverb buffer flush & sustain pedal state sync), `GameEngine::seek_to_ms`, and `NoteComparator::seek_to_ms`
+- [x] Implement interactive scrubbable timeline seek bar (horizontal track + piano-activity ticks + draggable circular thumb + hover timestamp) in `src/ui/status.rs` & wire into `src/app.rs`
+
 ## Completed: Phase 11 — Real Grand Piano SoundFont Engine & High-Res Piano AI
 - [x] Upgrade Demo Auto-Play audio engine (`src/audio/synth.rs`) to pure-Rust `rustysynth` SoundFont 2 stereo playback with Yamaha Disklavier Pro Acoustic Grand Piano (`YDP-GrandPiano.sf2`, auto-cached) + system SF2 + fallback synth
 - [x] Upgrade PulseAudio & cpal Demo output streams to true stereo (`FrontLeft`/`FrontRight`) with MIDI sustain pedal (CC 64) and reverb support

@@ -156,6 +156,61 @@ impl GameEngine {
         &self.steps
     }
 
+    /// Total song length (ms) covered by all steps.
+    pub fn song_duration_ms(&self) -> u64 {
+        self.steps
+            .iter()
+            .flat_map(|s| s.practice.notes.iter())
+            .map(|pn| pn.target.end_time_ms.max(pn.target.start_time_ms + 120))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Scrub/seek the falling highway to `target_ms` (forward or backward).
+    pub fn seek_to_ms(&mut self, target_ms: i64, is_demo: bool) {
+        let max_ms = self.song_duration_ms() as i64;
+        let clamped = target_ms.clamp(0, max_ms);
+        self.song_time_ms = clamped;
+        self.waiting_for_hit = false;
+        self.all_resolved_at_visual_ms = None;
+        self.last_hit = None;
+        self.last_wrong = None;
+
+        let mut hits = 0usize;
+        let mut misses = 0usize;
+
+        for step in &mut self.steps {
+            if step.start_time_ms() < clamped {
+                if is_demo {
+                    step.practice.set_status(NoteStatus::Hit);
+                    step.resolved_at_visual_ms = Some(self.visual_time_ms.saturating_sub(1000));
+                    step.wrong_shake_at_visual_ms = None;
+                    hits += 1;
+                } else {
+                    match step.status() {
+                        NoteStatus::Hit => {
+                            hits += 1;
+                        }
+                        _ => {
+                            step.practice.set_status(NoteStatus::Missed);
+                            step.resolved_at_visual_ms =
+                                Some(self.visual_time_ms.saturating_sub(1000));
+                            step.wrong_shake_at_visual_ms = None;
+                            misses += 1;
+                        }
+                    }
+                }
+            } else {
+                step.practice.set_status(NoteStatus::Pending);
+                step.resolved_at_visual_ms = None;
+                step.wrong_shake_at_visual_ms = None;
+            }
+        }
+
+        self.hits = hits;
+        self.misses = misses;
+    }
+
     pub fn accuracy_percent(&self) -> f32 {
         let total = self.steps.len();
         if total == 0 {
@@ -611,5 +666,28 @@ mod tests {
         game.advance(2000); // paused at 1000ms
         let res = game.process_detected(&detected(61, 100));
         assert!(matches!(res, GameHitOutcome::Hit { target_pitch: 60, .. }));
+    }
+
+    #[test]
+    fn seek_to_ms_scrubs_forward_and_rewinds_notes_back_to_pending() {
+        let mut game = GameEngine::new(
+            vec![
+                note(60, 1000, 1400),
+                note(64, 2000, 2400),
+                note(67, 3000, 3400),
+            ],
+            ComparatorConfig::default(),
+        );
+        game.seek_to_ms(2200, false);
+        assert_eq!(game.song_time_ms(), 2200);
+        assert_eq!(game.active_step_index(), Some(2));
+        assert_eq!(game.misses(), 2);
+
+        game.seek_to_ms(1500, false);
+        assert_eq!(game.song_time_ms(), 1500);
+        assert_eq!(game.active_step_index(), Some(1));
+        assert_eq!(game.misses(), 1);
+        assert_eq!(game.steps()[1].status(), NoteStatus::Pending);
+        assert_eq!(game.steps()[2].status(), NoteStatus::Pending);
     }
 }

@@ -13,6 +13,14 @@ use stem_splitter_core::{SplitOptions, SplitProgress, Stem};
 use crate::audio::loader;
 use crate::types::AudioData;
 
+/// Isolated piano stem (`Stem::Other`) paired with the time-aligned `Stem::Vocals`
+/// extracted from the same 4-stem HTDemucs pass so residual vocal bleed can be rejected.
+#[derive(Debug, Clone)]
+pub struct IsolatedPianoStems {
+    pub piano: AudioData,
+    pub vocals: Option<AudioData>,
+}
+
 type ProgressHook = Box<dyn Fn(&str, f32) + Send + 'static>;
 
 static REGISTER_HOOKS: Once = Once::new();
@@ -95,11 +103,11 @@ fn ensure_global_hooks() {
     });
 }
 
-/// Isolate the harmonic/piano stem (`Stem::Other`, removing vocals, drums, and bass)
-/// from `input_path` using HTDemucs ONNX (`stem-splitter-core`).
+/// Isolate the harmonic/piano stem (`Stem::Other`) AND aligned `Stem::Vocals`
+/// from `input_path` using 4-stem HTDemucs ONNX (`stem-splitter-core`) in one pass.
 ///
 /// `on_progress` receives `(stage_label, fraction_0_to_1)`.
-pub fn isolate_piano_stem<F>(input_path: &Path, on_progress: F) -> Result<AudioData>
+pub fn isolate_piano_stem<F>(input_path: &Path, on_progress: F) -> Result<IsolatedPianoStems>
 where
     F: Fn(&str, f32) + Send + 'static,
 {
@@ -122,24 +130,40 @@ where
         ..SplitOptions::default()
     };
 
-    let result = (|| -> Result<AudioData> {
+    let result = (|| -> Result<IsolatedPianoStems> {
         let input_str = input_path
             .to_str()
             .context("audio file path contains invalid UTF-8")?;
 
-        let exports = stem_splitter_core::extract_file(input_str, None, &[Stem::Other], opts)
-            .map_err(|e| anyhow::anyhow!("HTDemucs piano isolation failed: {e}"))?;
+        let exports = stem_splitter_core::extract_file(
+            input_str,
+            None,
+            &[Stem::Other, Stem::Vocals],
+            opts,
+        )
+        .map_err(|e| anyhow::anyhow!("HTDemucs piano isolation failed: {e}"))?;
 
         let other = exports
-            .into_iter()
+            .iter()
             .find(|e| e.stem == Stem::Other)
             .context("HTDemucs did not produce an 'other' (piano/keys) stem")?;
 
-        let mut isolated = loader::load_audio(Path::new(&other.path))
+        let mut piano = loader::load_audio(Path::new(&other.path))
             .context("failed to load isolated piano stem WAV")?;
+        let mut vocals = exports
+            .iter()
+            .find(|e| e.stem == Stem::Vocals)
+            .and_then(|v| loader::load_audio(Path::new(&v.path)).ok());
 
-        boost_if_very_quiet(&mut isolated.samples);
-        Ok(isolated)
+        // Apply the exact same quiet-stem gain scaling to both stems so their energy ratio stays true.
+        let gain = quiet_boost_gain(&piano.samples);
+        if (gain - 1.0).abs() > 1e-4 {
+            scale_samples(&mut piano.samples, gain);
+            if let Some(v) = vocals.as_mut() {
+                scale_samples(&mut v.samples, gain);
+            }
+        }
+        Ok(IsolatedPianoStems { piano, vocals })
     })();
 
     // Clear active hook and clean up temp WAVs immediately.
@@ -151,10 +175,7 @@ where
     result
 }
 
-/// If the isolated piano stem is very quiet (common when piano sits behind loud vocals/drums),
-/// gently raise gain so Basic Pitch onset detection does not miss real notes.
-/// Leaves healthy-level recordings untouched (preserving Basic Pitch's absolute-level sensitivity).
-pub fn boost_if_very_quiet(samples: &mut [f32]) {
+fn quiet_boost_gain(samples: &[f32]) -> f32 {
     let peak = samples
         .iter()
         .copied()
@@ -162,12 +183,27 @@ pub fn boost_if_very_quiet(samples: &mut [f32]) {
         .fold(0.0_f32, |acc, x| acc.max(x.abs()));
 
     if peak > 0.01 && peak < 0.28 {
-        let gain = (0.55 / peak).min(4.0);
-        for s in samples.iter_mut() {
-            if s.is_finite() {
-                *s = (*s * gain).clamp(-1.0, 1.0);
-            }
+        (0.55 / peak).min(4.0)
+    } else {
+        1.0
+    }
+}
+
+fn scale_samples(samples: &mut [f32], gain: f32) {
+    for s in samples.iter_mut() {
+        if s.is_finite() {
+            *s = (*s * gain).clamp(-1.0, 1.0);
         }
+    }
+}
+
+/// If the isolated piano stem is very quiet (common when piano sits behind loud vocals/drums),
+/// gently raise gain so onset detection does not miss real notes.
+#[cfg(test)]
+pub fn boost_if_very_quiet(samples: &mut [f32]) {
+    let gain = quiet_boost_gain(samples);
+    if (gain - 1.0).abs() > 1e-4 {
+        scale_samples(samples, gain);
     }
 }
 
@@ -322,13 +358,18 @@ mod tests {
         .expect("HTDemucs piano isolation should succeed");
         let _ = std::fs::remove_file(&path);
 
-        assert_eq!(isolated.sample_rate, 44_100);
-        assert!(isolated.duration_secs > 1.8);
+        assert_eq!(isolated.piano.sample_rate, 44_100);
+        assert!(isolated.piano.duration_secs > 1.8);
         let peak = isolated
+            .piano
             .samples
             .iter()
             .fold(0.0_f32, |a, &b| a.max(b.abs()));
-        println!("Isolated piano stem peak={peak:.3}, dur={:.2}s", isolated.duration_secs);
+        println!(
+            "Isolated piano stem peak={peak:.3}, dur={:.2}s, has_vocals={}",
+            isolated.piano.duration_secs,
+            isolated.vocals.is_some()
+        );
         assert!(peak > 0.05, "expected piano chord energy in isolated stem");
     }
 }

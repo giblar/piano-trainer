@@ -70,9 +70,3 @@
 - [x] Integrated ByteDance High-Resolution Piano Transcription ONNX (`src/transcription/piano_onnx.rs`, Kong et al. 2021, MAESTRO note F1 = 96.77%, CC-BY 4.0) via existing `ort` runtime with auto-caching, 50% overlap deframing, sub-frame onset/offset regression, sustain pedal detection, and silence RMS gating
 - [x] Wired full pipeline: HTDemucs AI Piano Isolation -> ByteDance High-Res Piano AI (with automatic Basic Pitch + waveform verification offline fallback) -> Yamaha Grand Piano SF2 Demo playback with real sustain pedals
 - [x] A/B ear-verified on full *Harum Manis* (intro solo piano, full-band verse, roaring bowed-violin climax, and quiet solo outro) and added unit + live round-trip tests
-
-## Phase 12: Dedicated 6-Stem Piano Extraction, Vocal-Bleed Rejection & Timeline Seek Bar
-- [x] Upgraded AI Piano Isolation (`src/transcription/isolate.rs`) to **HTDemucs 6-Stem ONNX** (`htdemucs_6s_fp16weights.onnx`, MIT, ~131 MB) extracting the dedicated **`piano`** stem (index 5, removing vocals, drums, bass, guitar, and strings/synths) AND aligned **`vocals`** stem (index 3) in one forward pass, with 4-stem + offline DSP fallbacks
-- [x] Added stereo audio loader (`load_audio_stereo` in `src/audio/loader.rs`) and cross-stem **Vocal-Bleed Rejection** (`filter_vocal_bleed` in `src/transcription/piano_onnx.rs`) comparing narrowband `f0` energy in the piano stem vs ±25-cent vibrato window in the vocals stem
-- [x] Added interactive **Scrubbable Timeline Seek Bar** (`draw_timeline_bar` in `src/ui/status.rs`: horizontal track + piano-activity tick marks + draggable circular thumb + hover timestamp badge + `MM:SS / MM:SS` readout)
-- [x] Implemented clean forward & backward seeking across all modes: live Demo audio (`SongSynth::seek_ms` with voice+reverb reset & sustain-pedal state restoration), Game Mode highway (`GameEngine::seek_to_ms` restoring rewound notes to Pending), and Practice Mode (`NoteComparator::seek_to_ms`)

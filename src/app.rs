@@ -17,8 +17,8 @@ use crate::ui::anim::PianoAnimState;
 use crate::ui::highway::{paint_highway, ResultsAction, DEFAULT_LOOK_AHEAD_MS};
 use crate::ui::piano::{compute_keyboard_layout, draw_piano, paint_piano_in_rect};
 use crate::ui::status::{
-    draw_status_bar, draw_timeline_bar, draw_top_bar, FeedbackOutcome, LastFeedback,
-    StatusBarAction, StatusBarView, TimelineView, TopBarAction,
+    draw_status_bar, draw_top_bar, FeedbackOutcome, LastFeedback, StatusBarAction, StatusBarView,
+    TopBarAction,
 };
 use crate::ui::theme;
 
@@ -171,9 +171,7 @@ impl PianoTrainerApp {
                 let Some(game) = &mut self.game else {
                     return;
                 };
-                if game.is_all_resolved() {
-                    game.reset();
-                }
+                game.reset();
                 self.last_feedback = None;
                 self.piano_anim.clear();
             }
@@ -207,21 +205,8 @@ impl PianoTrainerApp {
         self.game_running = false;
         self.demo_session.take();
 
-        let start_from_ms = self.game.as_ref().and_then(|g| {
-            let t = g.song_time_ms();
-            if t > 0 && !g.is_all_resolved() {
-                Some(t)
-            } else {
-                None
-            }
-        });
-
         if let Some(game) = &mut self.game {
-            if let Some(t) = start_from_ms {
-                game.seek_to_ms(t, true);
-            } else {
-                game.reset();
-            }
+            game.reset();
         }
         self.last_feedback = None;
         self.piano_anim.clear();
@@ -236,9 +221,6 @@ impl PianoTrainerApp {
             Some(wake),
         ) {
             Ok(session) => {
-                if let Some(t) = start_from_ms {
-                    session.seek_ms(t);
-                }
                 self.demo_session = Some(session);
                 self.last_frame_time_s = Some(now_s);
                 self.state = AppState::ReadyToPractice;
@@ -352,65 +334,6 @@ impl PianoTrainerApp {
             self.stop_session(now_s);
             self.rebuild_engines(now_s);
         }
-    }
-
-    fn total_song_duration_ms(&self) -> u64 {
-        let from_notes = self
-            .game
-            .as_ref()
-            .map(GameEngine::song_duration_ms)
-            .or_else(|| self.comparator.as_ref().map(NoteComparator::song_duration_ms))
-            .unwrap_or(0);
-        let from_audio = self
-            .duration_secs
-            .map(|d| (d.max(0.0) * 1000.0).round() as u64)
-            .unwrap_or(0);
-        from_notes.max(from_audio)
-    }
-
-    fn current_timeline_ms(&self) -> u64 {
-        if let Some(demo) = &self.demo_session {
-            return demo.song_time_ms().max(0) as u64;
-        }
-        match self.mode {
-            AppMode::Game => self
-                .game
-                .as_ref()
-                .map(|g| g.song_time_ms().max(0) as u64)
-                .unwrap_or(0),
-            AppMode::Practice => self
-                .comparator
-                .as_ref()
-                .map(NoteComparator::current_time_ms)
-                .unwrap_or(0),
-        }
-    }
-
-    fn seek_to_ms(&mut self, target_ms: u64, now_s: f64) {
-        let is_demo = self.demo_session.is_some();
-        if let Some(demo) = &self.demo_session {
-            demo.seek_ms(target_ms as i64);
-        }
-        match self.mode {
-            AppMode::Game => {
-                if let Some(game) = &mut self.game {
-                    game.seek_to_ms(target_ms as i64, is_demo);
-                    if is_demo {
-                        let sounding = game.sounding_pitches();
-                        self.piano_anim.sync_targets(sounding, now_s);
-                    } else {
-                        self.sync_target_highlight(now_s);
-                    }
-                }
-            }
-            AppMode::Practice => {
-                if let Some(cmp) = &mut self.comparator {
-                    cmp.seek_to_ms(target_ms);
-                    self.sync_target_highlight(now_s);
-                }
-            }
-        }
-        self.last_feedback = None;
     }
 
     fn tick_game_and_demo(&mut self, now_s: f64) {
@@ -682,20 +605,6 @@ impl eframe::App for PianoTrainerApp {
             .frame(outer_margin)
             .show_separator_line(false)
             .show(ctx, |ui| {
-                let total_ms = self.total_song_duration_ms();
-                if !self.raw_notes.is_empty() && total_ms > 0 {
-                    let timeline_view = TimelineView {
-                        current_ms: self.current_timeline_ms(),
-                        total_ms,
-                        is_demo_playing: is_demo,
-                        notes: &self.raw_notes,
-                    };
-                    if let Some(seek_ms) = draw_timeline_bar(ui, &timeline_view) {
-                        self.seek_to_ms(seek_ms, now_s);
-                    }
-                    ui.add_space(6.0);
-                }
-
                 let (hits, total_steps, progress_steps, completed) = match self.mode {
                     AppMode::Practice => match &self.comparator {
                         Some(cmp) => (

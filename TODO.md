@@ -1,12 +1,5 @@
 # TODO
 
-## Completed: Phase 12 — Dedicated 6-Stem Piano Extraction, Vocal Rejection & Seek Bar
-- [x] Add `load_audio_stereo` in `src/audio/loader.rs` for native stereo HTDemucs 6-stem separation
-- [x] Implement HTDemucs 6-stem ONNX (`htdemucs_6s_fp16weights.onnx`, MIT) in `src/transcription/isolate.rs` extracting dedicated `piano` (index 5) and aligned `vocals` (index 3) stems in a single pass with automatic 4-stem & offline DSP fallbacks
-- [x] Add cross-stem vocal-bleed filter (`filter_vocal_bleed` in `src/transcription/piano_onnx.rs`) rejecting notes whose fundamental energy is dominated by the vocals stem
-- [x] Add `SongSynth::seek_ms` / `DemoPlaybackSession::seek_ms`, `GameEngine::seek_to_ms`, and `NoteComparator::seek_to_ms`
-- [x] Add custom scrubbable timeline seek bar (track line + draggable circular knob + note activity ticks + hover timestamp) in `src/ui/status.rs` & wire into `src/app.rs`
-
 ## Completed: Phase 11 — Real Grand Piano SoundFont Engine & High-Res Piano AI
 - [x] Upgrade Demo Auto-Play audio engine (`src/audio/synth.rs`) to pure-Rust `rustysynth` SoundFont 2 stereo playback with Yamaha Disklavier Pro Acoustic Grand Piano (`YDP-GrandPiano.sf2`, auto-cached) + system SF2 + fallback synth
 - [x] Upgrade PulseAudio & cpal Demo output streams to true stereo (`FrontLeft`/`FrontRight`) with MIDI sustain pedal (CC 64) and reverb support

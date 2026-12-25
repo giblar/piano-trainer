@@ -2,11 +2,11 @@
 //! and jitter-free bottom status bar with fixed-position transport controls.
 
 use egui::{
-    Align, Align2, Button, Color32, FontFamily, FontId, Layout, Pos2, ProgressBar, Rect, RichText,
-    Rounding, Sense, Stroke, TextWrapMode, Ui, Vec2,
+    Align, Button, Color32, FontFamily, FontId, Layout, ProgressBar, RichText, Rounding, Stroke,
+    TextWrapMode, Ui, Vec2,
 };
 
-use crate::types::{midi_to_note_name, AppMode, AppState, NoteEvent};
+use crate::types::{midi_to_note_name, AppMode, AppState};
 use crate::ui::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,7 +197,7 @@ pub fn draw_top_bar(
             if ui
                 .add_enabled(!busy, egui::Checkbox::new(&mut iso, "AI Piano Isolation"))
                 .on_hover_text(
-                    "Use HTDemucs 6-stem AI (dedicated piano stem) + vocal-bleed rejection + High-Res Piano AI to extract ONLY the piano from full songs",
+                    "Use HTDemucs neural stem separation to strip vocals, drums, and bass before transcribing piano (slower, much more accurate on full songs)",
                 )
                 .changed()
             {
@@ -347,177 +347,6 @@ fn draw_status_pill(
                 ui.label(RichText::new(label).color(color).size(12.0).strong());
             });
         });
-}
-
-/// Information passed to the scrubbable song timeline bar (garis + bulet).
-pub struct TimelineView<'a> {
-    pub current_ms: u64,
-    pub total_ms: u64,
-    pub is_demo_playing: bool,
-    pub notes: &'a [NoteEvent],
-}
-
-/// Format milliseconds as `MM:SS`.
-pub fn format_time_ms(ms: u64) -> String {
-    format_duration(ms as f32 / 1000.0)
-}
-
-/// Draw a sleek interactive audio-player-style seek bar (horizontal track + draggable circular thumb)
-/// with subtle note-activity ticks and hover timestamp readout. Returns `Some(target_ms)` while
-/// the user clicks or drags the bar.
-pub fn draw_timeline_bar(ui: &mut Ui, view: &TimelineView<'_>) -> Option<u64> {
-    if view.total_ms == 0 {
-        return None;
-    }
-    let mut seek_target = None;
-    let total_f = view.total_ms.max(1) as f32;
-    let progress = (view.current_ms as f32 / total_f).clamp(0.0, 1.0);
-    let accent = if view.is_demo_playing {
-        theme::SUCCESS
-    } else {
-        theme::ACCENT
-    };
-
-    egui::Frame::none()
-        .fill(theme::PANEL)
-        .stroke(Stroke::new(1.0_f32, theme::BORDER))
-        .rounding(Rounding::same(theme::PANEL_ROUNDING))
-        .inner_margin(egui::Margin::symmetric(14.0, 6.0))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-
-                // Current timestamp (left)
-                ui.label(
-                    RichText::new(format_time_ms(view.current_ms.min(view.total_ms)))
-                        .font(FontId::new(12.0, FontFamily::Monospace))
-                        .color(theme::TEXT),
-                );
-
-                // Interactive track + draggable circular knob (center)
-                let desired_w = (ui.available_width() - 52.0).max(120.0);
-                let (rect, response) =
-                    ui.allocate_exact_size(Vec2::new(desired_w, 22.0), Sense::click_and_drag());
-
-                let pad_x = 8.0_f32;
-                let rail_left = rect.left() + pad_x;
-                let rail_right = (rect.right() - pad_x).max(rail_left + 1.0);
-                let rail_w = rail_right - rail_left;
-                let center_y = rect.center().y;
-                let rail_h = 5.0_f32;
-
-                // Handle click or drag scrubbing
-                let mut display_frac = progress;
-                let mut hover_frac: Option<f32> = None;
-                if let Some(pos) = response.interact_pointer_pos() {
-                    let frac = ((pos.x - rail_left) / rail_w).clamp(0.0, 1.0);
-                    if response.dragged() || response.clicked() {
-                        display_frac = frac;
-                        seek_target = Some((frac * total_f).round() as u64);
-                    }
-                }
-                if response.hovered() || response.dragged() {
-                    if let Some(pos) = ui.ctx().pointer_hover_pos() {
-                        hover_frac = Some(((pos.x - rail_left) / rail_w).clamp(0.0, 1.0));
-                    }
-                }
-
-                let painter = ui.painter();
-
-                // 1. Background rail
-                let rail_rect = Rect::from_min_max(
-                    Pos2::new(rail_left, center_y - rail_h * 0.5),
-                    Pos2::new(rail_right, center_y + rail_h * 0.5),
-                );
-                painter.rect_filled(rail_rect, Rounding::same(rail_h * 0.5), theme::SURFACE);
-
-                // 2. Subtle piano-note activity markers along the track (bucketed cleanly)
-                let buckets = (rail_w / 4.0).floor().clamp(24.0, 180.0) as usize;
-                let mut has_note = vec![false; buckets];
-                for n in view.notes {
-                    let b = ((n.start_time_ms as f32 / total_f) * buckets as f32) as usize;
-                    if b < buckets {
-                        has_note[b] = true;
-                    }
-                }
-                let tick_color = Color32::from_rgba_unmultiplied(0xc0, 0xca, 0xf5, 36);
-                for (b, &active) in has_note.iter().enumerate() {
-                    if active {
-                        let x = rail_left + ((b as f32 + 0.5) / buckets as f32) * rail_w;
-                        painter.line_segment(
-                            [
-                                Pos2::new(x, center_y - rail_h * 0.5 - 2.0),
-                                Pos2::new(x, center_y + rail_h * 0.5 + 2.0),
-                            ],
-                            Stroke::new(1.5_f32, tick_color),
-                        );
-                    }
-                }
-
-                // 3. Filled progress rail
-                let thumb_x = rail_left + display_frac * rail_w;
-                let filled_rect = Rect::from_min_max(
-                    Pos2::new(rail_left, center_y - rail_h * 0.5),
-                    Pos2::new(thumb_x.max(rail_left), center_y + rail_h * 0.5),
-                );
-                painter.rect_filled(filled_rect, Rounding::same(rail_h * 0.5), accent);
-
-                // 4. Draggable circular thumb ("bulet") with hover/drag halo
-                let active_thumb = response.hovered() || response.dragged();
-                let thumb_center = Pos2::new(thumb_x, center_y);
-                let thumb_r = if active_thumb { 8.0_f32 } else { 6.5_f32 };
-                if active_thumb {
-                    let glow = Color32::from_rgba_unmultiplied(
-                        accent.r(),
-                        accent.g(),
-                        accent.b(),
-                        65,
-                    );
-                    painter.circle_filled(thumb_center, thumb_r + 4.5, glow);
-                }
-                painter.circle_filled(thumb_center, thumb_r, accent);
-                painter.circle_stroke(
-                    thumb_center,
-                    thumb_r,
-                    Stroke::new(1.8_f32, Color32::from_rgb(0xf4, 0xf6, 0xff)),
-                );
-
-                // 5. Hover / drag timestamp badge above pointer
-                if let Some(hf) = hover_frac {
-                    let hover_ms = (hf * total_f).round() as u64;
-                    let hx = rail_left + hf * rail_w;
-                    let label = format_time_ms(hover_ms);
-                    let badge_center = Pos2::new(
-                        hx.clamp(rail_left + 22.0, rail_right - 22.0),
-                        rect.top() - 7.0,
-                    );
-                    let badge_rect =
-                        Rect::from_center_size(badge_center, Vec2::new(42.0, 16.0));
-                    painter.rect_filled(badge_rect, Rounding::same(4.0), theme::SURFACE);
-                    painter.rect_stroke(
-                        badge_rect,
-                        Rounding::same(4.0),
-                        Stroke::new(1.0_f32, theme::BORDER),
-                    );
-                    painter.text(
-                        badge_center,
-                        Align2::CENTER_CENTER,
-                        label,
-                        FontId::new(10.5, FontFamily::Monospace),
-                        theme::TEXT,
-                    );
-                }
-
-                // Total duration (right)
-                ui.label(
-                    RichText::new(format_time_ms(view.total_ms))
-                        .font(FontId::new(12.0, FontFamily::Monospace))
-                        .color(theme::TEXT_MUTED),
-                );
-            });
-        });
-
-    seek_target
 }
 
 /// Information passed to the bottom status bar.

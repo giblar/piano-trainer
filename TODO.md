@@ -5,6 +5,8 @@
 - [x] Implement `merge_mask_pump_stutters` & `filter_vocal_bleed` in `src/transcription/piano_onnx.rs` calibrated against *When I Was Your Man* sheet music & *Harum Manis*
 - [x] Implement `SongSynth::seek_ms` / `DemoPlaybackSession::seek_ms` (full voice + reverb buffer flush & sustain pedal state sync), `GameEngine::seek_to_ms`, and `NoteComparator::seek_to_ms`
 - [x] Implement interactive scrubbable timeline seek bar (horizontal track + piano-activity ticks + draggable circular thumb + hover timestamp) in `src/ui/status.rs` & wire into `src/app.rs`
+- [x] Add Demo output volume slider + mute toggle and live microphone input level meter (`src/audio/synth.rs`, `src/audio/mic.rs`, `src/ui/status.rs`)
+- [x] Upgrade `src/transcription/piano_onnx.rs` to 6-stage `DecodedPianoNote` neural+acoustic ghost elimination (`onset_peak`, `early_frame_mean`, chord-aware vocal bleed, stutter merge, harmonic de-ghosting, isolated micro-ghost cleanup) and ear-verify both complete 3.5-minute FLAC songs end-to-end
 
 ## Completed: Phase 11 — Real Grand Piano SoundFont Engine & High-Res Piano AI
 - [x] Upgrade Demo Auto-Play audio engine (`src/audio/synth.rs`) to pure-Rust `rustysynth` SoundFont 2 stereo playback with Yamaha Disklavier Pro Acoustic Grand Piano (`YDP-GrandPiano.sf2`, auto-cached) + system SF2 + fallback synth

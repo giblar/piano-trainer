@@ -323,12 +323,14 @@ pub fn spawn_full_analysis(
             }
 
             // Stage 2: Dedicated High-Res Piano AI (ByteDance CRNN note+pedal ONNX)
-            // + mask-pump stutter merger + cross-stem vocal-bleed rejection,
+            // + 6-stage neural & acoustic refinement (frame confidence, mask-pump stutter merger,
+            // overtone de-ghosting, chord-aware cross-stem vocal-bleed rejection, micro-ghost cleanup),
             // falling back cleanly to tuned Basic Pitch if offline/unavailable.
             let tx_hi = tx.clone();
             let wake_hi = wake_ui.clone();
-            let hi_res = piano_onnx::transcribe_piano_onnx(
+            let hi_res = piano_onnx::transcribe_piano_onnx_with_vocals(
                 &analysis_audio,
+                vocals_audio.as_ref(),
                 PianoOnnxConfig::default(),
                 move |stage, p| {
                     let _ = tx_hi.send(TranscriptionEvent::Progress {
@@ -343,21 +345,11 @@ pub fn spawn_full_analysis(
 
             match hi_res {
                 Ok(res) if !res.notes.is_empty() => {
-                    let clean_notes = piano_onnx::filter_vocal_bleed(
-                        res.notes,
-                        &analysis_audio,
-                        vocals_audio.as_ref(),
-                    );
-                    if !clean_notes.is_empty() {
-                        emit(TranscriptionEvent::Finished {
-                            notes: clean_notes,
-                            pedals: res.pedals,
-                        });
-                        return;
-                    }
-                    eprintln!(
-                        "Vocal-bleed filter removed all candidates; trying Basic Pitch fallback..."
-                    );
+                    emit(TranscriptionEvent::Finished {
+                        notes: res.notes,
+                        pedals: res.pedals,
+                    });
+                    return;
                 }
                 Ok(_) => {
                     eprintln!(

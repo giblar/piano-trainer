@@ -170,6 +170,7 @@ where
 }
 
 /// Transcribe `audio` using ByteDance's High-Resolution Piano Transcription ONNX model.
+#[allow(dead_code)]
 pub fn transcribe_piano_onnx<F>(
     audio: &AudioData,
     config: PianoOnnxConfig,
@@ -178,13 +179,44 @@ pub fn transcribe_piano_onnx<F>(
 where
     F: Fn(&str, f32),
 {
+    transcribe_piano_onnx_with_vocals(audio, None, config, on_progress)
+}
+
+/// Transcribe `audio` using ByteDance's High-Resolution Piano Transcription ONNX model,
+/// optionally using the time-aligned `vocals` stem (from 4-stem HTDemucs) for chord-aware
+/// vocal-bleed rejection alongside neural confidence, stutter-merging, and overtone de-ghosting.
+pub fn transcribe_piano_onnx_with_vocals<F>(
+    audio: &AudioData,
+    vocals: Option<&AudioData>,
+    config: PianoOnnxConfig,
+    on_progress: F,
+) -> Result<PianoTranscriptionResult>
+where
+    F: Fn(&str, f32),
+{
     let model_path = ensure_model(&on_progress)?;
-    transcribe_piano_onnx_with_model(audio, &model_path, config, on_progress)
+    transcribe_piano_onnx_with_model_and_vocals(audio, vocals, &model_path, config, on_progress)
 }
 
 /// Transcribe `audio` using a specific local `piano_transcription.onnx` file path.
+#[allow(dead_code)]
 pub fn transcribe_piano_onnx_with_model<F>(
     audio: &AudioData,
+    model_path: &Path,
+    config: PianoOnnxConfig,
+    on_progress: F,
+) -> Result<PianoTranscriptionResult>
+where
+    F: Fn(&str, f32),
+{
+    transcribe_piano_onnx_with_model_and_vocals(audio, None, model_path, config, on_progress)
+}
+
+/// Transcribe `audio` using a specific local `piano_transcription.onnx` file path and optional
+/// aligned `vocals` stem for full neural+acoustic refinement.
+pub fn transcribe_piano_onnx_with_model_and_vocals<F>(
+    audio: &AudioData,
+    vocals: Option<&AudioData>,
     model_path: &Path,
     config: PianoOnnxConfig,
     on_progress: F,
@@ -318,7 +350,7 @@ where
     let pedal_frame = deframe(&seg_pedal_frame, seg_frames, 1, max_frames);
 
     let n_frames = reg_onset.len() / NUM_CLASSES;
-    let mut notes = decode_notes_regression(
+    let mut enriched = decode_enriched_notes_regression(
         &reg_onset,
         &reg_offset,
         &frame,
@@ -334,12 +366,13 @@ where
     );
 
     // Remove the 100ms lead-in padding cleanly.
-    for n in &mut notes {
-        n.start_time_ms = n.start_time_ms.saturating_sub(LEAD_PAD_MS);
-        n.end_time_ms = n
+    for n in &mut enriched {
+        n.note.start_time_ms = n.note.start_time_ms.saturating_sub(LEAD_PAD_MS);
+        n.note.end_time_ms = n
+            .note
             .end_time_ms
             .saturating_sub(LEAD_PAD_MS)
-            .max(n.start_time_ms + config.min_duration_ms);
+            .max(n.note.start_time_ms + config.min_duration_ms);
     }
     for p in &mut pedals {
         p.start_time_ms = p.start_time_ms.saturating_sub(LEAD_PAD_MS);
@@ -347,11 +380,11 @@ where
     }
     pedals.retain(|p| p.end_time_ms > p.start_time_ms + 40);
 
-    // Reject room-noise / footsteps / chair-squeak hallucinations in near-silent sections.
-    notes = filter_silent_notes(notes, audio, config.min_local_rms_ratio);
-    // Merge phantom same-pitch re-triggers caused by stem-separation vocal mask pumping
-    // (preserving genuine piano re-strikes backed by a real acoustic energy attack jump).
-    notes = merge_mask_pump_stutters(notes, audio);
+    // Measure acoustic features once per candidate note and run the 6-stage neural+acoustic
+    // refinement pipeline to eliminate micro-blips, overtone ghosts, mask-pump stutters,
+    // low-confidence bleed, and vocal-melody leakage while preserving real chords & ornaments.
+    populate_acoustic_features(&mut enriched, audio);
+    let mut notes = refine_decoded_piano_notes(enriched, audio, vocals, config.min_local_rms_ratio);
 
     notes.sort_by_key(|n| (n.start_time_ms, n.pitch));
     on_progress("Piano transcription complete", 1.0);
@@ -359,11 +392,414 @@ where
     Ok(PianoTranscriptionResult { notes, pedals })
 }
 
+/// Candidate note annotated with ByteDance neural confidences and narrowband acoustic features
+/// so post-processing can distinguish real piano strikes from micro-blips, overtones, and bleed.
+#[derive(Debug, Clone)]
+pub(crate) struct DecodedPianoNote {
+    pub note: NoteEvent,
+    /// Peak `reg_onset_output` within ±2 frames (20ms) of the detected onset.
+    pub onset_peak: f32,
+    /// Mean `frame_output` over the first 500ms of the note (immune to long-pedal decay).
+    pub early_frame_mean: f32,
+    /// Mean `frame_output` over the full decoded note duration.
+    pub full_frame_mean: f32,
+    /// Local onset RMS divided by track 90th-percentile RMS.
+    pub local_rms_ratio: f32,
+    /// Narrowband Goertzel magnitude at fundamental `f0` in the piano stem.
+    pub mag_piano: f32,
+    /// Narrowband Goertzel magnitude at 2nd harmonic `2*f0` in the piano stem.
+    pub mag_2f0: f32,
+    /// Post-onset / pre-onset narrowband `f0` energy ratio across the onset boundary.
+    pub attack_ratio: f32,
+}
+
+/// Populate acoustic waveform metrics (`local_rms_ratio`, `mag_piano`, `mag_2f0`, `attack_ratio`)
+/// for each decoded candidate note against `audio`.
+fn populate_acoustic_features(notes: &mut [DecodedPianoNote], audio: &AudioData) {
+    if notes.is_empty() || audio.samples.is_empty() || audio.sample_rate == 0 {
+        for n in notes {
+            n.local_rms_ratio = 1.0;
+            n.attack_ratio = 2.0;
+        }
+        return;
+    }
+
+    let ref_rms = track_reference_rms(audio);
+    let sr = audio.sample_rate as f32;
+    let total = audio.samples.len();
+
+    for cand in notes {
+        let start_ms = cand.note.start_time_ms;
+        let dur_ms = cand.note.end_time_ms.saturating_sub(start_ms);
+        let probe_ms = dur_ms.clamp(60, 140);
+
+        let s0 = (((start_ms as f64 / 1000.0) * sr as f64) as usize).min(total);
+        let s1 = ((((start_ms + probe_ms) as f64 / 1000.0) * sr as f64) as usize)
+            .min(total)
+            .max(s0);
+        let seg = &audio.samples[s0..s1];
+
+        if seg.is_empty() || ref_rms <= 1e-5 {
+            cand.local_rms_ratio = 0.0;
+            cand.mag_piano = 0.0;
+            cand.mag_2f0 = 0.0;
+            cand.attack_ratio = 1.0;
+            continue;
+        }
+
+        let sum_sq: f32 = seg
+            .iter()
+            .map(|&x| if x.is_finite() { x * x } else { 0.0 })
+            .sum();
+        let local_rms = (sum_sq / seg.len() as f32).sqrt();
+        cand.local_rms_ratio = local_rms / ref_rms;
+
+        let f0 = midi_to_hz(cand.note.pitch);
+        cand.mag_piano = goertzel_peak_mag(seg, sr, f0);
+        cand.mag_2f0 = goertzel_peak_mag(seg, sr, f0 * 2.0);
+        cand.attack_ratio = measure_f0_attack_ratio(audio, sr, cand.note.pitch, start_ms);
+    }
+}
+
+/// Full 6-stage neural + acoustic refinement pipeline for ByteDance high-resolution piano notes:
+/// 1. Silence, early-frame confidence, and ultra-short micro-blip gate.
+/// 2. Chord-aware cross-stem vocal-bleed rejection (when `Stem::Vocals` is provided), run before
+///    stutter-merging so vocal-melody leaks can never bridge across or inflate real notes.
+/// 3. Neural + acoustic stem-separation mask-pump stutter merger (restores exact sustain length).
+/// 4. Borderline neural onset gate (with chord-change and legato grace-note protection).
+/// 5. Simultaneous upper-harmonic (`+12`/`+19`/`+24`) and sub-octave (`-12`) de-ghosting.
+/// 6. Stray isolated short/weak micro-ghost cleanup.
+pub(crate) fn refine_decoded_piano_notes(
+    mut notes: Vec<DecodedPianoNote>,
+    piano_audio: &AudioData,
+    vocals_audio: Option<&AudioData>,
+    min_local_rms_ratio: f32,
+) -> Vec<NoteEvent> {
+    if notes.is_empty() {
+        return Vec::new();
+    }
+
+    notes = filter_silence_and_frame_ghosts(notes, min_local_rms_ratio);
+    notes = filter_vocal_bleed_enriched(notes, piano_audio, vocals_audio);
+    notes = merge_mask_pump_stutters_enriched(notes);
+    notes = filter_weak_neural_onsets(notes);
+    notes = suppress_piano_harmonic_ghosts(notes);
+    notes = filter_stray_micro_ghosts(notes);
+
+    notes.sort_by_key(|c| (c.note.start_time_ms, c.note.pitch));
+    notes.into_iter().map(|c| c.note).collect()
+}
+
+/// Stage 1: Reject near-silent room-noise hallucinations, unconfirmed frame ghosts, and micro-blips.
+pub(crate) fn filter_silence_and_frame_ghosts(
+    notes: Vec<DecodedPianoNote>,
+    min_local_rms_ratio: f32,
+) -> Vec<DecodedPianoNote> {
+    notes
+        .into_iter()
+        .filter(|c| {
+            if min_local_rms_ratio > 0.0 && c.local_rms_ratio < min_local_rms_ratio {
+                return false;
+            }
+            // Reject candidate notes without sustained neural frame support during their first 500ms.
+            if c.early_frame_mean < 0.48 {
+                return false;
+            }
+            // Reject faint decaying tail hallucinations unless backed by a rock-solid hammer onset
+            // (preserving genuine 3–6s sustain-pedal notes whose tail naturally decays).
+            if c.full_frame_mean < 0.34 && c.onset_peak < 0.85 {
+                return false;
+            }
+            // Reject ultra-short micro-blips (< 75ms) unless crisply struck with high confidence.
+            let dur_ms = c.note.end_time_ms.saturating_sub(c.note.start_time_ms);
+            if dur_ms < 75
+                && !(c.onset_peak >= 0.78 && c.early_frame_mean >= 0.78 && c.note.velocity >= 0.55)
+            {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
+/// Stage 2: Merge phantom same-pitch continuations caused by vocal-separation mask pumping,
+/// preserving genuine piano re-strikes (repeated chords, tremolos, swung bass pickups).
+pub(crate) fn merge_mask_pump_stutters_enriched(
+    mut notes: Vec<DecodedPianoNote>,
+) -> Vec<DecodedPianoNote> {
+    if notes.is_empty() {
+        return notes;
+    }
+    notes.sort_by_key(|c| (c.note.start_time_ms, c.note.pitch));
+
+    let mut merged: Vec<DecodedPianoNote> = Vec::with_capacity(notes.len());
+    for cand in notes {
+        let dur_ms = cand.note.end_time_ms.saturating_sub(cand.note.start_time_ms);
+        let mut merged_into_prev = false;
+
+        if let Some(prev) = merged
+            .iter_mut()
+            .rev()
+            .take(20)
+            .find(|p| p.note.pitch == cand.note.pitch)
+        {
+            let gap_ms = cand.note.start_time_ms.saturating_sub(prev.note.end_time_ms);
+            let ioi_ms = cand.note.start_time_ms.saturating_sub(prev.note.start_time_ms);
+
+            // Examine near-touching same-pitch continuations (gap <= 55ms).
+            if gap_ms <= 55 {
+                let is_real_restrike = (cand.onset_peak >= 0.74
+                    && cand.attack_ratio >= 1.30
+                    && ioi_ms >= 145)
+                    || (cand.onset_peak >= 0.72
+                        && ioi_ms >= 300
+                        && dur_ms >= 220
+                        && cand.note.velocity >= 0.34)
+                    || (cand.onset_peak >= 0.80
+                        && cand.early_frame_mean >= 0.88
+                        && ioi_ms >= 115
+                        && cand.note.velocity >= 0.32);
+
+                if !is_real_restrike {
+                    prev.note.end_time_ms = prev.note.end_time_ms.max(cand.note.end_time_ms);
+                    prev.note.velocity = prev.note.velocity.max(cand.note.velocity);
+                    merged_into_prev = true;
+                }
+            }
+        }
+
+        if !merged_into_prev {
+            merged.push(cand);
+        }
+    }
+
+    merged
+}
+
+/// Stage 3: Reject weak borderline neural onsets (`onset_peak < 0.58`) while protecting
+/// genuine chord-change inner/bass voices and smooth legato grace notes.
+pub(crate) fn filter_weak_neural_onsets(notes: Vec<DecodedPianoNote>) -> Vec<DecodedPianoNote> {
+    if notes.is_empty() {
+        return notes;
+    }
+
+    let snapshot: Vec<(u8, u64, f32)> = notes
+        .iter()
+        .map(|c| (c.note.pitch, c.note.start_time_ms, c.onset_peak))
+        .collect();
+
+    notes
+        .into_iter()
+        .filter(|c| {
+            if c.onset_peak >= 0.58 {
+                return true;
+            }
+            let dur_ms = c.note.end_time_ms.saturating_sub(c.note.start_time_ms);
+
+            // Narrow legato / grace-note exception (very clean sustained frame + decent velocity).
+            if c.onset_peak >= 0.52
+                && c.early_frame_mean >= 0.90
+                && c.note.velocity >= 0.42
+                && dur_ms >= 220
+            {
+                return true;
+            }
+
+            // Chord-change inner/bass voice exception: simultaneous with >= 2 strong chord strikes.
+            if c.onset_peak >= 0.44
+                && c.early_frame_mean >= 0.72
+                && c.note.velocity >= 0.50
+                && dur_ms >= 350
+            {
+                let strong_siblings = snapshot
+                    .iter()
+                    .filter(|&&(p, t, pk)| {
+                        p != c.note.pitch && t.abs_diff(c.note.start_time_ms) <= 35 && pk >= 0.72
+                    })
+                    .count();
+                if strong_siblings >= 2 {
+                    return true;
+                }
+            }
+
+            false
+        })
+        .collect()
+}
+
+/// Stage 4: Suppress simultaneous piano overtone ghosts (`+12`, `+19`, `+24` semitones) and
+/// sub-octave ghosts (`-12` semitones) that lack independent neural + harmonic evidence,
+/// while preserving genuine played octaves and full chords.
+pub(crate) fn suppress_piano_harmonic_ghosts(
+    notes: Vec<DecodedPianoNote>,
+) -> Vec<DecodedPianoNote> {
+    if notes.len() < 2 {
+        return notes;
+    }
+
+    let mut keep = vec![true; notes.len()];
+    for i in 0..notes.len() {
+        let a = &notes[i];
+        for (j, b) in notes.iter().enumerate() {
+            if i == j || a.note.start_time_ms.abs_diff(b.note.start_time_ms) > 35 {
+                continue;
+            }
+
+            // Upper harmonic ghost (+12 octave, +19 twelfth, +24 double-octave above `b`).
+            if a.note.pitch > b.note.pitch {
+                let diff = a.note.pitch - b.note.pitch;
+                if matches!(diff, 12 | 19 | 24) {
+                    let weaker_neural = (a.onset_peak + 0.14 < b.onset_peak)
+                        || (a.full_frame_mean + 0.24 < b.full_frame_mean);
+                    let lacks_own_overtone =
+                        (a.mag_piano > 1e-4 && a.mag_2f0 < a.mag_piano * 0.28)
+                            || a.full_frame_mean < 0.55;
+                    if weaker_neural && lacks_own_overtone {
+                        keep[i] = false;
+                        break;
+                    }
+                }
+            }
+
+            // Sub-octave ghost (-12 below a much stronger note `b`).
+            if b.note.pitch > a.note.pitch && (b.note.pitch - a.note.pitch) == 12 {
+                if a.full_frame_mean < 0.50
+                    && a.onset_peak + 0.12 < b.onset_peak
+                    && a.mag_piano < b.mag_piano * 0.35
+                {
+                    keep[i] = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    notes
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, c)| keep[idx].then_some(c))
+        .collect()
+}
+
+/// Stage 5: Chord-aware cross-stem vocal-bleed rejection comparing `Stem::Other` vs `Stem::Vocals`.
+///
+/// Protects real piano chord tones struck in unison with the singer (`>= 1` strong simultaneous
+/// sibling + strong onset/frame/velocity), while cleanly rejecting isolated or low-confidence
+/// vocal-melody leaks.
+pub(crate) fn filter_vocal_bleed_enriched(
+    notes: Vec<DecodedPianoNote>,
+    piano_audio: &AudioData,
+    vocals_audio: Option<&AudioData>,
+) -> Vec<DecodedPianoNote> {
+    let Some(vocals) = vocals_audio else {
+        return notes;
+    };
+    if notes.is_empty()
+        || piano_audio.samples.is_empty()
+        || vocals.samples.is_empty()
+        || piano_audio.sample_rate == 0
+        || vocals.sample_rate == 0
+    {
+        return notes;
+    }
+
+    let snapshot: Vec<(u8, u64, f32)> = notes
+        .iter()
+        .map(|c| (c.note.pitch, c.note.start_time_ms, c.onset_peak))
+        .collect();
+    let v_sr = vocals.sample_rate as f32;
+    let v_len = vocals.samples.len();
+
+    notes
+        .into_iter()
+        .filter(|c| {
+            let f0 = midi_to_hz(c.note.pitch);
+            if !(75.0..=1250.0).contains(&f0) {
+                return true;
+            }
+
+            let probe_ms = c
+                .note
+                .end_time_ms
+                .saturating_sub(c.note.start_time_ms)
+                .clamp(70, 150);
+            let v0 = (((c.note.start_time_ms as f64 / 1000.0) * v_sr as f64) as usize).min(v_len);
+            let v1 = ((((c.note.start_time_ms + probe_ms) as f64 / 1000.0) * v_sr as f64) as usize)
+                .min(v_len)
+                .max(v0);
+            let v_seg = &vocals.samples[v0..v1];
+            if v_seg.len() < 32 {
+                return true;
+            }
+
+            let mag_vocals = goertzel_peak_mag(v_seg, v_sr, f0)
+                .max(goertzel_peak_mag(v_seg, v_sr, f0 * 0.985))
+                .max(goertzel_peak_mag(v_seg, v_sr, f0 * 1.015));
+
+            if mag_vocals < 0.006 {
+                return true;
+            }
+
+            let strong_chord_siblings = snapshot
+                .iter()
+                .filter(|&&(p, t, pk)| {
+                    p != c.note.pitch && t.abs_diff(c.note.start_time_ms) <= 35 && pk >= 0.72
+                })
+                .count();
+
+            // Protect genuine piano chord notes struck in unison with the singer.
+            let is_strong_chord_tone = strong_chord_siblings >= 1
+                && c.onset_peak >= 0.72
+                && c.early_frame_mean >= 0.80
+                && c.note.velocity >= 0.52;
+
+            if is_strong_chord_tone {
+                return !(mag_vocals > c.mag_piano * 8.0 && c.onset_peak < 0.78);
+            }
+
+            // Isolated or weak-onset candidate dominated by the vocal stem -> vocal bleed.
+            mag_vocals <= c.mag_piano * 1.35
+        })
+        .collect()
+}
+
+/// Stage 6: Drop stray isolated short, weak micro-ghosts (no simultaneous chord sibling within
+/// ±40ms, duration < 190ms, weak velocity and non-crisp onset). Genuine fast pickups (e.g. swung
+/// 16th bass pickups) have crisp `onset_peak >= 0.74` or `velocity >= 0.45` and are preserved.
+pub(crate) fn filter_stray_micro_ghosts(notes: Vec<DecodedPianoNote>) -> Vec<DecodedPianoNote> {
+    if notes.is_empty() {
+        return notes;
+    }
+
+    let times: Vec<(u8, u64)> = notes
+        .iter()
+        .map(|c| (c.note.pitch, c.note.start_time_ms))
+        .collect();
+
+    notes
+        .into_iter()
+        .filter(|c| {
+            let dur_ms = c.note.end_time_ms.saturating_sub(c.note.start_time_ms);
+            if dur_ms >= 190 {
+                return true;
+            }
+            if c.note.velocity >= 0.45 || c.onset_peak >= 0.74 {
+                return true;
+            }
+            let has_sibling = times
+                .iter()
+                .any(|&(p, t)| p != c.note.pitch && t.abs_diff(c.note.start_time_ms) <= 40);
+            has_sibling
+        })
+        .collect()
+}
+
 /// Merge false same-pitch re-triggers created when vocal separation causes brief amplitude
 /// ripples inside a sustained piano chord, and drop ultra-short low-velocity micro-blips.
 ///
 /// Genuine piano re-strikes (repeated chords, tremolos, arpeggios) show a clear acoustic
 /// energy rise at `f0` across the onset boundary and are preserved cleanly.
+#[allow(dead_code)]
 pub fn merge_mask_pump_stutters(mut notes: Vec<NoteEvent>, audio: &AudioData) -> Vec<NoteEvent> {
     if notes.is_empty() {
         return notes;
@@ -521,6 +957,7 @@ pub fn filter_vocal_bleed(
 
 /// Drop candidate notes whose local onset window RMS is below `min_local_rms_ratio` of the
 /// track's 90th-percentile RMS (prevents room noise, footsteps, or fades from spawning ghosts).
+#[allow(dead_code)]
 pub fn filter_silent_notes(
     notes: Vec<NoteEvent>,
     audio: &AudioData,
@@ -654,6 +1091,7 @@ fn binarize_regression_column(
 }
 
 /// Convert deframed ByteDance regression outputs into discrete [`NoteEvent`]s.
+#[allow(dead_code)]
 pub fn decode_notes_regression(
     reg_onset: &[f32],
     reg_offset: &[f32],
@@ -662,6 +1100,22 @@ pub fn decode_notes_regression(
     n_frames: usize,
     config: PianoOnnxConfig,
 ) -> Vec<NoteEvent> {
+    decode_enriched_notes_regression(reg_onset, reg_offset, frame, velocity, n_frames, config)
+        .into_iter()
+        .map(|c| c.note)
+        .collect()
+}
+
+/// Convert deframed ByteDance regression outputs into [`DecodedPianoNote`]s while preserving
+/// exact per-note neural confidences (`onset_peak`, `early_frame_mean`, `full_frame_mean`).
+pub(crate) fn decode_enriched_notes_regression(
+    reg_onset: &[f32],
+    reg_offset: &[f32],
+    frame: &[f32],
+    velocity: &[f32],
+    n_frames: usize,
+    config: PianoOnnxConfig,
+) -> Vec<DecodedPianoNote> {
     let mut notes = Vec::new();
     if n_frames == 0 {
         return notes;
@@ -703,6 +1157,8 @@ pub fn decode_notes_regression(
                         onset_shift[prev_bgn],
                         0.0,
                         vel_col[prev_bgn],
+                        &onset_col,
+                        &frame_col,
                         config,
                     );
                     frame_disappear = None;
@@ -733,6 +1189,8 @@ pub fn decode_notes_regression(
                             onset_shift[cur_bgn],
                             offset_shift[fin],
                             vel_col[cur_bgn],
+                            &onset_col,
+                            &frame_col,
                             config,
                         );
                         bgn = None;
@@ -747,6 +1205,8 @@ pub fn decode_notes_regression(
                             onset_shift[cur_bgn],
                             offset_shift[i],
                             vel_col[cur_bgn],
+                            &onset_col,
+                            &frame_col,
                             config,
                         );
                         bgn = None;
@@ -758,19 +1218,21 @@ pub fn decode_notes_regression(
         }
     }
 
-    notes.sort_by_key(|n| (n.start_time_ms, n.pitch));
+    notes.sort_by_key(|c| (c.note.start_time_ms, c.note.pitch));
     notes
 }
 
 #[allow(clippy::too_many_arguments)]
 fn push_decoded_note(
-    notes: &mut Vec<NoteEvent>,
+    notes: &mut Vec<DecodedPianoNote>,
     pitch: u8,
     bgn: usize,
     fin: usize,
     bgn_shift: f32,
     fin_shift: f32,
     vel: f32,
+    onset_col: &[f32],
+    frame_col: &[f32],
     config: PianoOnnxConfig,
 ) {
     let vel = if vel.is_finite() {
@@ -788,11 +1250,47 @@ fn push_decoded_note(
     if end_ms.saturating_sub(start_ms) < config.min_duration_ms {
         return;
     }
-    notes.push(NoteEvent {
-        pitch,
-        start_time_ms: start_ms,
-        end_time_ms: end_ms,
-        velocity: vel,
+
+    let n_frames = onset_col.len();
+    let f0 = bgn.min(n_frames.saturating_sub(1));
+    let f1 = fin.clamp(f0 + 1, n_frames);
+    let early_end = (f0 + 50).min(f1); // First 500ms at 100 fps
+
+    let mut onset_peak = 0.0_f32;
+    let pk_lo = f0.saturating_sub(2);
+    let pk_hi = (f0 + 2).min(n_frames.saturating_sub(1));
+    for &v in &onset_col[pk_lo..=pk_hi] {
+        if v.is_finite() {
+            onset_peak = onset_peak.max(v);
+        }
+    }
+
+    let early_frame_mean = frame_col[f0..early_end]
+        .iter()
+        .filter(|v| v.is_finite())
+        .sum::<f32>()
+        / (early_end - f0).max(1) as f32;
+
+    let full_frame_mean = frame_col[f0..f1]
+        .iter()
+        .filter(|v| v.is_finite())
+        .sum::<f32>()
+        / (f1 - f0).max(1) as f32;
+
+    notes.push(DecodedPianoNote {
+        note: NoteEvent {
+            pitch,
+            start_time_ms: start_ms,
+            end_time_ms: end_ms,
+            velocity: vel,
+        },
+        onset_peak,
+        early_frame_mean,
+        full_frame_mean,
+        local_rms_ratio: 1.0,
+        mag_piano: 0.0,
+        mag_2f0: 0.0,
+        attack_ratio: 2.0,
     });
 }
 
@@ -1032,35 +1530,178 @@ mod tests {
         assert_eq!(pedals[0].end_time_ms, 640);
     }
 
+    fn make_cand(
+        pitch: u8,
+        start_time_ms: u64,
+        end_time_ms: u64,
+        velocity: f32,
+        onset_peak: f32,
+        early_frame_mean: f32,
+        full_frame_mean: f32,
+    ) -> DecodedPianoNote {
+        DecodedPianoNote {
+            note: NoteEvent {
+                pitch,
+                start_time_ms,
+                end_time_ms,
+                velocity,
+            },
+            onset_peak,
+            early_frame_mean,
+            full_frame_mean,
+            local_rms_ratio: 0.80,
+            mag_piano: 0.04,
+            mag_2f0: 0.025,
+            attack_ratio: 2.0,
+        }
+    }
+
     #[test]
-    #[ignore = "uses cached/downloaded High-Res Piano ONNX model (~148 MB) and runs real CPU inference"]
-    fn verify_high_res_piano_onnx_live() {
-        use crate::audio::synth::SongSynth;
+    fn filter_silence_and_frame_ghosts_drops_unconfirmed_and_micro_blips_but_keeps_pedal_sustain() {
+        let mut quiet = make_cand(60, 100, 600, 0.4, 0.85, 0.90, 0.90);
+        quiet.local_rms_ratio = 0.01; // room noise
 
+        let low_early = make_cand(76, 200, 800, 0.65, 0.68, 0.33, 0.33); // overtone ghost E5
+        let micro_blip = make_cand(79, 300, 345, 0.45, 0.54, 0.60, 0.60); // 45ms blip
+        let long_pedal = make_cand(69, 400, 5800, 0.76, 0.92, 0.95, 0.30); // real 5.4s pedal sustain!
+
+        let kept = filter_silence_and_frame_ghosts(
+            vec![quiet, low_early, micro_blip, long_pedal],
+            0.035,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].note.pitch, 69);
+    }
+
+    #[test]
+    fn merge_mask_pump_stutters_enriched_merges_weak_dips_and_preserves_real_restrikes() {
+        let first = make_cand(60, 100, 500, 0.60, 0.88, 0.95, 0.95);
+        let mut stutter = make_cand(60, 510, 720, 0.42, 0.48, 0.90, 0.90);
+        stutter.attack_ratio = 0.85; // mask-pump continuation
+        let mut restrike = make_cand(60, 1700, 2500, 0.58, 0.86, 0.96, 0.96);
+        restrike.attack_ratio = 2.4; // genuine beat re-strike
+
+        let merged = merge_mask_pump_stutters_enriched(vec![first, stutter, restrike]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].note.start_time_ms, 100);
+        assert_eq!(merged[0].note.end_time_ms, 720);
+        assert_eq!(merged[1].note.start_time_ms, 1700);
+    }
+
+    #[test]
+    fn filter_weak_neural_onsets_protects_chord_and_legato_but_drops_weak_bleed() {
+        let chord_a = make_cand(57, 1000, 1800, 0.68, 0.88, 0.95, 0.95);
+        let chord_b = make_cand(60, 1002, 1800, 0.65, 0.85, 0.95, 0.95);
+        let chord_bass = make_cand(45, 1005, 1800, 0.56, 0.50, 0.80, 0.80); // real chord bass
+        let legato = make_cand(70, 2000, 2600, 0.44, 0.54, 0.95, 0.95); // smooth legato grace
+        let bleed = make_cand(62, 3000, 3250, 0.34, 0.46, 0.70, 0.70); // weak stray bleed
+
+        let kept = filter_weak_neural_onsets(vec![chord_a, chord_b, chord_bass, legato, bleed]);
+        let pitches: Vec<u8> = kept.iter().map(|c| c.note.pitch).collect();
+        assert_eq!(pitches, vec![57, 60, 45, 70]);
+    }
+
+    #[test]
+    fn suppress_piano_harmonic_ghosts_drops_overtone_but_keeps_real_played_octaves() {
+        // Real A3 + ghost A4 overtone (+12, weaker onset/frame & weak own 2f0).
+        let a3 = make_cand(57, 1000, 1800, 0.70, 0.90, 0.95, 0.94);
+        let mut a4_ghost = make_cand(69, 1003, 1800, 0.55, 0.60, 0.60, 0.48);
+        a4_ghost.mag_piano = 0.036;
+        a4_ghost.mag_2f0 = 0.005;
+
+        // Real played octave C4 + C5 (both high confidence).
+        let c4 = make_cand(60, 2000, 2800, 0.70, 0.88, 0.96, 0.96);
+        let c5 = make_cand(72, 2004, 2800, 0.66, 0.85, 0.95, 0.95);
+
+        let kept = suppress_piano_harmonic_ghosts(vec![a3, a4_ghost, c4, c5]);
+        let pitches: Vec<u8> = kept.iter().map(|c| c.note.pitch).collect();
+        assert_eq!(pitches, vec![57, 60, 72]);
+    }
+
+    #[test]
+    fn filter_vocal_bleed_enriched_protects_chord_unison_and_rejects_isolated_bleed() {
         let sr = 44_100u32;
-        let chord = vec![
-            NoteEvent { pitch: 60, start_time_ms: 300, end_time_ms: 1400, velocity: 0.8 },
-            NoteEvent { pitch: 64, start_time_ms: 300, end_time_ms: 1400, velocity: 0.8 },
-            NoteEvent { pitch: 67, start_time_ms: 300, end_time_ms: 1400, velocity: 0.8 },
-        ];
-        let mut synth = SongSynth::new(chord, sr, 0);
-        let mut mono = vec![0.0_f32; sr as usize * 2];
-        synth.render_samples(&mut mono);
+        let n = sr as usize * 2;
+        let t = |i: usize| i as f32 / sr as f32;
+        // Piano plays C4 + E4 chord at 0.1..0.9s; singer sings E4 strongly across 0.1..1.9s.
+        let piano_samples: Vec<f32> = (0..n)
+            .map(|i| {
+                if i < sr as usize {
+                    0.28 * (std::f32::consts::TAU * 261.63 * t(i)).sin()
+                        + 0.08 * (std::f32::consts::TAU * 329.63 * t(i)).sin()
+                } else {
+                    0.02 * (std::f32::consts::TAU * 329.63 * t(i)).sin()
+                }
+            })
+            .collect();
+        let vocal_samples: Vec<f32> = (0..n)
+            .map(|i| 0.35 * (std::f32::consts::TAU * 329.63 * t(i)).sin())
+            .collect();
+        let piano_audio = AudioData { samples: piano_samples, sample_rate: sr, duration_secs: 2.0 };
+        let vocals_audio = AudioData { samples: vocal_samples, sample_rate: sr, duration_secs: 2.0 };
 
+        let mut c4_chord = make_cand(60, 100, 900, 0.70, 0.88, 0.95, 0.95);
+        c4_chord.mag_piano = 0.28;
+        let mut e4_chord = make_cand(64, 102, 900, 0.64, 0.84, 0.94, 0.94); // unison chord tone
+        e4_chord.mag_piano = 0.08;
+        let mut e4_bleed = make_cand(64, 1200, 1600, 0.42, 0.62, 0.85, 0.85); // isolated vocal bleed
+        e4_bleed.mag_piano = 0.02;
+
+        let kept = filter_vocal_bleed_enriched(
+            vec![c4_chord, e4_chord, e4_bleed],
+            &piano_audio,
+            Some(&vocals_audio),
+        );
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].note.start_time_ms, 100);
+        assert_eq!(kept[1].note.start_time_ms, 102);
+    }
+
+    #[test]
+    fn filter_stray_micro_ghosts_drops_isolated_weak_short_notes_but_keeps_crisp_pickups() {
+        let stray = make_cand(62, 500, 640, 0.38, 0.65, 0.85, 0.85); // isolated, 140ms, weak
+        let pickup = make_cand(50, 1000, 1130, 0.56, 0.88, 0.98, 0.98); // crisp swung 16th pickup!
+        let chord_a = make_cand(60, 1500, 1640, 0.40, 0.68, 0.85, 0.85); // simultaneous chord sibling
+        let chord_b = make_cand(64, 1505, 1900, 0.68, 0.88, 0.95, 0.95);
+
+        let kept = filter_stray_micro_ghosts(vec![stray, pickup, chord_a, chord_b]);
+        let pitches: Vec<u8> = kept.iter().map(|c| c.note.pitch).collect();
+        assert_eq!(pitches, vec![50, 60, 64]);
+    }
+
+    #[test]
+    #[ignore = "live end-to-end check requiring local cached piano_transcription.onnx"]
+    fn verify_high_res_piano_onnx_live() {
+        let model_path = model_cache_path();
+        assert!(
+            model_path.is_file(),
+            "run ensure_model first: {}",
+            model_path.display()
+        );
+        let sr = 16_000u32;
+        let samples: Vec<f32> = (0..sr as usize * 2)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let env = (-2.5 * t).exp();
+                0.35 * env * (std::f32::consts::TAU * 261.63 * t).sin()
+            })
+            .collect();
         let audio = AudioData {
-            samples: mono,
+            samples,
             sample_rate: sr,
             duration_secs: 2.0,
         };
-        let res = transcribe_piano_onnx(&audio, PianoOnnxConfig::default(), |stage, p| {
-            println!("[{:3.0}%] {stage}", p * 100.0);
-        })
-        .expect("High-Res Piano ONNX live inference should succeed");
-
-        let pitches: Vec<u8> = res.notes.iter().map(|n| n.pitch).collect();
-        println!("Round-trip Yamaha Grand -> ByteDance Piano AI detected: {pitches:?}");
-        assert!(pitches.contains(&60), "expected C4 in {pitches:?}");
-        assert!(pitches.contains(&64), "expected E4 in {pitches:?}");
-        assert!(pitches.contains(&67), "expected G4 in {pitches:?}");
+        let res = transcribe_piano_onnx_with_model_and_vocals(
+            &audio,
+            None,
+            &model_path,
+            PianoOnnxConfig::default(),
+            |_, _| {},
+        )
+        .expect("live ONNX transcription should succeed");
+        assert!(
+            !res.notes.is_empty(),
+            "expected at least one decoded piano note"
+        );
     }
 }

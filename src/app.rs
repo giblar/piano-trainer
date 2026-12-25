@@ -40,6 +40,8 @@ pub struct PianoTrainerApp {
     demo_session: Option<DemoPlaybackSession>,
     /// Previous `egui` clock timestamp (`now_s`) used to compute smooth `dt_ms`.
     last_frame_time_s: Option<f64>,
+    /// Sub-millisecond fractional remainder so Game Mode runs at exact 1.000x tempo across all refresh rates.
+    frame_dt_remainder_ms: f64,
     look_ahead_ms: f32,
     allow_semitone_tolerance: bool,
     /// Output sound level (`0.0..=1.0`) for Demo Auto-Play piano playback.
@@ -69,6 +71,7 @@ impl Default for PianoTrainerApp {
             game_running: false,
             demo_session: None,
             last_frame_time_s: None,
+            frame_dt_remainder_ms: 0.0,
             look_ahead_ms: DEFAULT_LOOK_AHEAD_MS,
             allow_semitone_tolerance: false,
             output_volume: 1.0,
@@ -459,8 +462,16 @@ impl PianoTrainerApp {
 
     fn tick_game_and_demo(&mut self, now_s: f64) {
         let dt_ms = match self.last_frame_time_s {
-            Some(prev) => ((now_s - prev).clamp(0.0, 0.1) * 1000.0).round() as i64,
-            None => 0,
+            Some(prev) => {
+                let raw_ms = (now_s - prev).clamp(0.0, 0.1) * 1000.0 + self.frame_dt_remainder_ms;
+                let whole = raw_ms.floor();
+                self.frame_dt_remainder_ms = (raw_ms - whole).max(0.0);
+                whole as i64
+            }
+            None => {
+                self.frame_dt_remainder_ms = 0.0;
+                0
+            }
         };
         self.last_frame_time_s = Some(now_s);
 

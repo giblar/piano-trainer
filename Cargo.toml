@@ -34,3 +34,14 @@ cpal = "0.15"
 pulseaudio = "0.3"
 futures-executor = "0.3"
 cpal = { version = "0.15", optional = true }
+
+# Keep real-time DSP / audio synthesis fast even in `cargo run` (debug builds)
+# so live Demo playback never underruns, stutters, or drifts tempo.
+[profile.dev.package.rustysynth]
+opt-level = 3
+
+[profile.dev.package.symphonia]
+opt-level = 2
+
+[profile.dev.package.pitch-detection]
+opt-level = 2

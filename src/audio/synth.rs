@@ -282,13 +282,25 @@ fn build_midi_schedule(
     let sr = sample_rate.max(8_000) as i64;
     let ms_to_sample = |ms: i64| (ms * sr) / 1000;
 
-    let mut events = Vec::with_capacity(notes.len() * 2 + pedals.len() * 2);
+    // Pre-clamp overlapping same-pitch notes so an earlier note's NoteOff can never
+    // prematurely cut off a freshly struck NoteOn of the same pitch.
+    let mut sorted_notes: Vec<NoteEvent> = notes.to_vec();
+    sorted_notes.sort_by_key(|n| (n.start_time_ms, n.pitch));
+
+    let mut events = Vec::with_capacity(sorted_notes.len() * 2 + pedals.len() * 2);
     let mut last_end_ms = 0_i64;
 
-    for n in notes {
+    for i in 0..sorted_notes.len() {
+        let n = &sorted_notes[i];
         let start_ms = n.start_time_ms as i64;
-        // Ensure a subtle acoustic damper release while avoiding overlapping re-strikes.
-        let end_ms = (n.end_time_ms as i64).max(start_ms + 80);
+        let mut end_ms = (n.end_time_ms as i64).max(start_ms + 80);
+
+        if let Some(next_same) = sorted_notes[i + 1..].iter().find(|m| m.pitch == n.pitch) {
+            let next_start = next_same.start_time_ms as i64;
+            if next_start > start_ms && end_ms > next_start {
+                end_ms = next_start;
+            }
+        }
         last_end_ms = last_end_ms.max(end_ms);
 
         events.push(ScheduledMidiEvent {
@@ -462,7 +474,7 @@ impl SongSynth {
 
         let mut settings = SynthesizerSettings::new(sr as i32);
         settings.enable_reverb_and_chorus = true;
-        settings.maximum_polyphony = 128;
+        settings.maximum_polyphony = 64;
 
         let mut synth = Synthesizer::new(&sound_font, &settings)
             .map_err(|e| anyhow::anyhow!("failed to initialize SoundFont synthesizer: {e}"))?;
@@ -842,8 +854,10 @@ fn start_playback_backend(
         48_000
     };
 
-    // Stereo Float32Le = 8 bytes per frame. ~30ms buffer keeps highway visuals tightly synced.
-    let target_bytes = ((sample_rate as usize / 33).max(512) * 2 * std::mem::size_of::<f32>()) as u32;
+    // Stereo Float32Le = 8 bytes per frame. ~66ms target buffer with ~16ms refills prevents
+    // PulseAudio/PipeWire underruns & tempo jitter while keeping highway visuals smoothly synced.
+    let target_bytes = ((sample_rate as usize / 15).max(1024) * 2 * std::mem::size_of::<f32>()) as u32;
+    let min_req_bytes = (target_bytes / 4).max(512 * 8);
 
     let mut props = Props::new();
     props.set(
@@ -868,7 +882,7 @@ fn start_playback_backend(
             max_length: target_bytes * 4,
             target_length: target_bytes,
             pre_buffering: target_bytes,
-            minimum_request_length: target_bytes / 2,
+            minimum_request_length: min_req_bytes,
             fragment_size: u32::MAX,
         },
         flags: StreamFlags {
@@ -886,6 +900,11 @@ fn start_playback_backend(
     let synth = Arc::new(Mutex::new(song_synth));
     let synth_cb = Arc::clone(&synth);
 
+    // Pre-allocate scratch buffers outside the real-time audio callback to eliminate heap jitter.
+    let scratch_cap = (target_bytes as usize / 8).max(4096);
+    let mut left_scratch = vec![0.0_f32; scratch_cap];
+    let mut right_scratch = vec![0.0_f32; scratch_cap];
+
     let callback = move |buf: &mut [u8]| -> usize {
         if finished.load(Ordering::Relaxed) {
             buf.fill(0);
@@ -896,12 +915,19 @@ fn start_playback_backend(
         if n_frames == 0 {
             return 0;
         }
-        let mut left = vec![0.0_f32; n_frames];
-        let mut right = vec![0.0_f32; n_frames];
+        if left_scratch.len() < n_frames {
+            left_scratch.resize(n_frames, 0.0);
+            right_scratch.resize(n_frames, 0.0);
+        }
+        let left = &mut left_scratch[..n_frames];
+        let right = &mut right_scratch[..n_frames];
+        left.fill(0.0);
+        right.fill(0.0);
+
         let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
         let done = if let Ok(mut s) = synth_cb.lock() {
             s.set_volume(vol);
-            let done = s.render_stereo(&mut left, &mut right);
+            let done = s.render_stereo(left, right);
             song_time_ms.store(s.song_time_ms(), Ordering::Relaxed);
             done
         } else {
@@ -1212,6 +1238,51 @@ mod tests {
 
         assert!(loud_peak > 0.05, "loud_peak={loud_peak}");
         assert!(silent_peak < 1e-4, "silent_peak={silent_peak}");
+    }
+
+    #[test]
+    fn midi_schedule_clamps_overlapping_same_pitch_note_off_before_fresh_note_on() {
+        let notes = vec![
+            NoteEvent { pitch: 60, start_time_ms: 0, end_time_ms: 600, velocity: 0.8 },
+            NoteEvent { pitch: 60, start_time_ms: 400, end_time_ms: 900, velocity: 0.8 },
+        ];
+        let (schedule, _) = build_midi_schedule(&notes, &[], 48_000);
+        // The first note's NoteOff must be clamped to 400ms (19_200 samples), NOT 600ms,
+        // so it never cuts off the second note after it starts!
+        let note_offs: Vec<i64> = schedule
+            .iter()
+            .filter(|e| matches!(e.kind, MidiScheduleKind::NoteOff { pitch: 60 }))
+            .map(|e| e.sample_pos)
+            .collect();
+        assert_eq!(note_offs, vec![19_200, 43_200]);
+    }
+
+    #[test]
+    fn song_synth_renders_dense_sustained_chords_faster_than_realtime() {
+        let notes: Vec<NoteEvent> = [36u8, 48, 55, 60, 64, 67, 72, 76]
+            .iter()
+            .flat_map(|&p| {
+                [
+                    NoteEvent { pitch: p, start_time_ms: 0, end_time_ms: 800, velocity: 0.75 },
+                    NoteEvent { pitch: p, start_time_ms: 400, end_time_ms: 1200, velocity: 0.75 },
+                ]
+            })
+            .collect();
+        let pedals = vec![PedalEvent { start_time_ms: 0, end_time_ms: 1200 }];
+        let sr = 48_000u32;
+        let mut synth = SongSynth::with_pedals(notes, pedals, sr, 0);
+        synth.seek_ms(0);
+        let mut left = vec![0.0_f32; sr as usize];
+        let mut right = vec![0.0_f32; sr as usize];
+
+        let t0 = std::time::Instant::now();
+        synth.render_stereo(&mut left, &mut right);
+        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        // Must render 1000ms of 16-voice sustained piano well under 250ms even in debug builds!
+        assert!(
+            elapsed_ms < 250.0,
+            "1s of sustained piano audio took {elapsed_ms:.1}ms (risk of audio underrun/tempo drift!)"
+        );
     }
 
     #[test]

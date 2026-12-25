@@ -523,7 +523,7 @@ pub(crate) fn filter_silence_and_frame_ghosts(
 }
 
 /// Stage 2: Merge phantom same-pitch continuations caused by vocal-separation mask pumping,
-/// preserving genuine piano re-strikes (repeated chords, tremolos, swung bass pickups).
+/// preserving genuine piano re-strikes (repeated chord downbeats, tremolos, swung bass pickups).
 pub(crate) fn merge_mask_pump_stutters_enriched(
     mut notes: Vec<DecodedPianoNote>,
 ) -> Vec<DecodedPianoNote> {
@@ -531,6 +531,11 @@ pub(crate) fn merge_mask_pump_stutters_enriched(
         return notes;
     }
     notes.sort_by_key(|c| (c.note.start_time_ms, c.note.pitch));
+
+    let snapshot: Vec<(u8, u64, f32)> = notes
+        .iter()
+        .map(|c| (c.note.pitch, c.note.start_time_ms, c.onset_peak))
+        .collect();
 
     let mut merged: Vec<DecodedPianoNote> = Vec::with_capacity(notes.len());
     for cand in notes {
@@ -548,17 +553,28 @@ pub(crate) fn merge_mask_pump_stutters_enriched(
 
             // Examine near-touching same-pitch continuations (gap <= 55ms).
             if gap_ms <= 55 {
-                let is_real_restrike = (cand.onset_peak >= 0.74
-                    && cand.attack_ratio >= 1.30
-                    && ioi_ms >= 145)
-                    || (cand.onset_peak >= 0.72
+                let has_chord_downbeat = ioi_ms >= 280
+                    && snapshot.iter().any(|&(p, t, pk)| {
+                        p != cand.note.pitch
+                            && t.abs_diff(cand.note.start_time_ms) <= 35
+                            && pk >= 0.72
+                    });
+
+                let is_real_restrike = (has_chord_downbeat
+                    && cand.onset_peak >= 0.44
+                    && cand.note.velocity >= 0.42
+                    && dur_ms >= 150)
+                    || (cand.onset_peak >= 0.62
+                        && cand.attack_ratio >= 1.25
+                        && ioi_ms >= 140)
+                    || (cand.onset_peak >= 0.64
                         && ioi_ms >= 300
                         && dur_ms >= 220
                         && cand.note.velocity >= 0.34)
-                    || (cand.onset_peak >= 0.80
-                        && cand.early_frame_mean >= 0.88
+                    || (cand.onset_peak >= 0.76
+                        && cand.early_frame_mean >= 0.85
                         && ioi_ms >= 115
-                        && cand.note.velocity >= 0.32);
+                        && cand.note.velocity >= 0.30);
 
                 if !is_real_restrike {
                     prev.note.end_time_ms = prev.note.end_time_ms.max(cand.note.end_time_ms);
@@ -576,8 +592,8 @@ pub(crate) fn merge_mask_pump_stutters_enriched(
     merged
 }
 
-/// Stage 3: Reject weak borderline neural onsets (`onset_peak < 0.58`) while protecting
-/// genuine chord-change inner/bass voices and smooth legato grace notes.
+/// Stage 3: Reject weak borderline neural onsets (`onset_peak < 0.56`) while protecting
+/// genuine chord-change inner/bass voices and smooth sustained legato/melody notes.
 pub(crate) fn filter_weak_neural_onsets(notes: Vec<DecodedPianoNote>) -> Vec<DecodedPianoNote> {
     if notes.is_empty() {
         return notes;
@@ -591,25 +607,25 @@ pub(crate) fn filter_weak_neural_onsets(notes: Vec<DecodedPianoNote>) -> Vec<Dec
     notes
         .into_iter()
         .filter(|c| {
-            if c.onset_peak >= 0.58 {
+            if c.onset_peak >= 0.56 {
                 return true;
             }
             let dur_ms = c.note.end_time_ms.saturating_sub(c.note.start_time_ms);
 
-            // Narrow legato / grace-note exception (very clean sustained frame + decent velocity).
-            if c.onset_peak >= 0.52
-                && c.early_frame_mean >= 0.90
-                && c.note.velocity >= 0.42
+            // Smooth sustained legato / melody note backed by strong neural frame confidence.
+            if c.onset_peak >= 0.46
+                && c.early_frame_mean >= 0.85
+                && c.note.velocity >= 0.34
                 && dur_ms >= 220
             {
                 return true;
             }
 
-            // Chord-change inner/bass voice exception: simultaneous with >= 2 strong chord strikes.
-            if c.onset_peak >= 0.44
-                && c.early_frame_mean >= 0.72
-                && c.note.velocity >= 0.50
-                && dur_ms >= 350
+            // Genuine chord inner/bass/top voice struck together with >= 1 strong chord sibling.
+            if c.onset_peak >= 0.40
+                && c.early_frame_mean >= 0.62
+                && c.note.velocity >= 0.45
+                && dur_ms >= 180
             {
                 let strong_siblings = snapshot
                     .iter()
@@ -617,7 +633,7 @@ pub(crate) fn filter_weak_neural_onsets(notes: Vec<DecodedPianoNote>) -> Vec<Dec
                         p != c.note.pitch && t.abs_diff(c.note.start_time_ms) <= 35 && pk >= 0.72
                     })
                     .count();
-                if strong_siblings >= 2 {
+                if strong_siblings >= 1 {
                     return true;
                 }
             }
@@ -627,9 +643,11 @@ pub(crate) fn filter_weak_neural_onsets(notes: Vec<DecodedPianoNote>) -> Vec<Dec
         .collect()
 }
 
-/// Stage 4: Suppress simultaneous piano overtone ghosts (`+12`, `+19`, `+24` semitones) and
-/// sub-octave ghosts (`-12` semitones) that lack independent neural + harmonic evidence,
-/// while preserving genuine played octaves and full chords.
+/// Stage 4: Suppress simultaneous exact-octave (`+12`) overtone ghosts and sub-octave (`-12`)
+/// ghosts that clearly lack independent neural + harmonic evidence.
+///
+/// Deliberately NEVER suppresses `+19` (chord fifths like `C2+G3`, `G2+D4`, `F2+C4`) or `+24`
+/// (double-octaves) or crisp played octaves (`onset_peak >= 0.68`).
 pub(crate) fn suppress_piano_harmonic_ghosts(
     notes: Vec<DecodedPianoNote>,
 ) -> Vec<DecodedPianoNote> {
@@ -645,27 +663,25 @@ pub(crate) fn suppress_piano_harmonic_ghosts(
                 continue;
             }
 
-            // Upper harmonic ghost (+12 octave, +19 twelfth, +24 double-octave above `b`).
-            if a.note.pitch > b.note.pitch {
-                let diff = a.note.pitch - b.note.pitch;
-                if matches!(diff, 12 | 19 | 24) {
-                    let weaker_neural = (a.onset_peak + 0.14 < b.onset_peak)
-                        || (a.full_frame_mean + 0.24 < b.full_frame_mean);
-                    let lacks_own_overtone =
-                        (a.mag_piano > 1e-4 && a.mag_2f0 < a.mag_piano * 0.28)
-                            || a.full_frame_mean < 0.55;
-                    if weaker_neural && lacks_own_overtone {
-                        keep[i] = false;
-                        break;
-                    }
+            // Upper octave overtone ghost (+12 above `b`) with weak neural confidence & weak own 2f0.
+            if a.note.pitch > b.note.pitch && (a.note.pitch - b.note.pitch) == 12 {
+                let clearly_weak_ghost = a.onset_peak < 0.68
+                    && a.onset_peak + 0.18 < b.onset_peak
+                    && a.full_frame_mean < 0.68;
+                let lacks_own_overtone = (a.mag_piano > 1e-4 && a.mag_2f0 < a.mag_piano * 0.25)
+                    || a.full_frame_mean < 0.50;
+                if clearly_weak_ghost && lacks_own_overtone {
+                    keep[i] = false;
+                    break;
                 }
             }
 
             // Sub-octave ghost (-12 below a much stronger note `b`).
             if b.note.pitch > a.note.pitch && (b.note.pitch - a.note.pitch) == 12 {
-                if a.full_frame_mean < 0.50
-                    && a.onset_peak + 0.12 < b.onset_peak
-                    && a.mag_piano < b.mag_piano * 0.35
+                if a.onset_peak < 0.60
+                    && a.early_frame_mean < 0.52
+                    && a.onset_peak + 0.18 < b.onset_peak
+                    && a.mag_piano < b.mag_piano * 0.30
                 {
                     keep[i] = false;
                     break;
@@ -684,7 +700,7 @@ pub(crate) fn suppress_piano_harmonic_ghosts(
 /// Stage 5: Chord-aware cross-stem vocal-bleed rejection comparing `Stem::Other` vs `Stem::Vocals`.
 ///
 /// Protects real piano chord tones struck in unison with the singer (`>= 1` strong simultaneous
-/// sibling + strong onset/frame/velocity), while cleanly rejecting isolated or low-confidence
+/// sibling + clear onset/frame/velocity), while cleanly rejecting isolated or low-confidence
 /// vocal-melody leaks.
 pub(crate) fn filter_vocal_bleed_enriched(
     notes: Vec<DecodedPianoNote>,
@@ -749,12 +765,12 @@ pub(crate) fn filter_vocal_bleed_enriched(
 
             // Protect genuine piano chord notes struck in unison with the singer.
             let is_strong_chord_tone = strong_chord_siblings >= 1
-                && c.onset_peak >= 0.72
-                && c.early_frame_mean >= 0.80
-                && c.note.velocity >= 0.52;
+                && c.onset_peak >= 0.66
+                && c.early_frame_mean >= 0.62
+                && c.note.velocity >= 0.48;
 
             if is_strong_chord_tone {
-                return !(mag_vocals > c.mag_piano * 8.0 && c.onset_peak < 0.78);
+                return !(mag_vocals > c.mag_piano * 6.0 && c.onset_peak < 0.74);
             }
 
             // Isolated or weak-onset candidate dominated by the vocal stem -> vocal bleed.
@@ -764,8 +780,8 @@ pub(crate) fn filter_vocal_bleed_enriched(
 }
 
 /// Stage 6: Drop stray isolated short, weak micro-ghosts (no simultaneous chord sibling within
-/// ±40ms, duration < 190ms, weak velocity and non-crisp onset). Genuine fast pickups (e.g. swung
-/// 16th bass pickups) have crisp `onset_peak >= 0.74` or `velocity >= 0.45` and are preserved.
+/// ±40ms, short duration, weak velocity/onset). Genuine fast pickups (e.g. swung 16th bass
+/// pickups) have solid velocity (`>= 0.45`) or crisp high-confidence onset (`>= 0.84`) and stay.
 pub(crate) fn filter_stray_micro_ghosts(notes: Vec<DecodedPianoNote>) -> Vec<DecodedPianoNote> {
     if notes.is_empty() {
         return notes;
@@ -783,7 +799,13 @@ pub(crate) fn filter_stray_micro_ghosts(notes: Vec<DecodedPianoNote>) -> Vec<Dec
             if dur_ms >= 190 {
                 return true;
             }
-            if c.note.velocity >= 0.45 || c.onset_peak >= 0.74 {
+            if c.note.velocity >= 0.45 {
+                return true;
+            }
+            if c.note.velocity >= 0.36
+                && c.onset_peak >= 0.84
+                && c.early_frame_mean >= 0.90
+            {
                 return true;
             }
             let has_sibling = times
@@ -1667,6 +1689,38 @@ mod tests {
         let kept = filter_stray_micro_ghosts(vec![stray, pickup, chord_a, chord_b]);
         let pitches: Vec<u8> = kept.iter().map(|c| c.note.pitch).collect();
         assert_eq!(pitches, vec![50, 60, 64]);
+    }
+
+    #[test]
+    fn suppress_piano_harmonic_ghosts_never_drops_chord_fifths_or_double_octaves() {
+        // C2 bass + G3 fifth (+19) + C4 double-octave (+24) must ALL survive even if G3 has lower full_frame_mean.
+        let c2 = make_cand(36, 1000, 2600, 0.70, 0.92, 0.97, 0.97);
+        let mut g3 = make_cand(55, 1002, 1450, 0.67, 0.90, 0.78, 0.73);
+        g3.mag_piano = 0.062;
+        g3.mag_2f0 = 0.014;
+        let c4 = make_cand(60, 1004, 1800, 0.65, 0.88, 0.90, 0.85);
+
+        let kept = suppress_piano_harmonic_ghosts(vec![c2, g3, c4]);
+        let pitches: Vec<u8> = kept.iter().map(|c| c.note.pitch).collect();
+        assert_eq!(pitches, vec![36, 55, 60]);
+    }
+
+    #[test]
+    fn merge_mask_pump_stutters_preserves_chord_downbeat_restrikes() {
+        // Beat 3 G chord (34614ms) -> Beat 4 G chord (35430ms, gap=10ms, ioi=816ms).
+        let g3_b3 = make_cand(55, 34615, 35420, 0.64, 0.88, 0.99, 0.99);
+        let b3_b3 = make_cand(59, 34616, 35420, 0.59, 0.85, 0.99, 0.99);
+        let d4_b3 = make_cand(62, 34614, 35420, 0.58, 0.84, 0.99, 0.99);
+
+        let g3_b4 = make_cand(55, 35434, 35710, 0.66, 0.85, 0.99, 0.99);
+        let mut b3_b4 = make_cand(59, 35430, 35620, 0.60, 0.55, 0.99, 0.99);
+        b3_b4.attack_ratio = 1.1;
+        let mut d4_b4 = make_cand(62, 35433, 35710, 0.55, 0.49, 0.98, 0.98);
+        d4_b4.attack_ratio = 0.9;
+
+        let merged = merge_mask_pump_stutters_enriched(vec![g3_b3, b3_b3, d4_b3, g3_b4, b3_b4, d4_b4]);
+        // All 3 notes of Beat 4 must remain separate re-strikes, NOT merged into Beat 3!
+        assert_eq!(merged.len(), 6);
     }
 
     #[test]

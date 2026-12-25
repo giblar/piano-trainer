@@ -15,8 +15,9 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::TensorRef;
 
+use crate::audio::synth::midi_to_hz;
 use crate::transcription::basic_pitch::resample_mono;
-use crate::transcription::refine::track_reference_rms;
+use crate::transcription::refine::{goertzel_peak_mag, track_reference_rms};
 use crate::types::{AudioData, NoteEvent, PIANO_MIN_MIDI};
 
 /// Official CC-BY 4.0 ONNX conversion of ByteDance's High-Resolution Piano Transcription model.
@@ -353,6 +354,81 @@ where
     on_progress("Piano transcription complete", 1.0);
 
     Ok(PianoTranscriptionResult { notes, pedals })
+}
+
+/// Drop notes caused by vocal melody bleeding into the isolated piano stem.
+///
+/// Compares the narrowband fundamental energy `f0` in `piano_audio` against the time-aligned
+/// `vocals_audio` stem (including ±25 cents to catch singing vibrato & pitch slides).
+/// Real piano notes played while a singer sings a different pitch have strong `mag_piano`
+/// and low `mag_vocals`; even piano notes struck in unison with the singer keep strong
+/// `mag_piano` and high attack velocity. Pure vocal bleed is much louder in `vocals_audio`
+/// than in `piano_audio`.
+pub fn filter_vocal_bleed(
+    notes: Vec<NoteEvent>,
+    piano_audio: &AudioData,
+    vocals_audio: Option<&AudioData>,
+) -> Vec<NoteEvent> {
+    let Some(vocals) = vocals_audio else {
+        return notes;
+    };
+    if notes.is_empty()
+        || piano_audio.samples.is_empty()
+        || vocals.samples.is_empty()
+        || piano_audio.sample_rate == 0
+        || vocals.sample_rate == 0
+    {
+        return notes;
+    }
+
+    let p_sr = piano_audio.sample_rate as f32;
+    let v_sr = vocals.sample_rate as f32;
+
+    notes
+        .into_iter()
+        .filter(|n| {
+            let f0 = midi_to_hz(n.pitch);
+            // Human singing voice fundamentals almost always sit between E2 (82 Hz) and D6 (1175 Hz).
+            if !(75.0..=1250.0).contains(&f0) {
+                return true;
+            }
+
+            let probe_ms = n.end_time_ms.saturating_sub(n.start_time_ms).clamp(70, 150);
+            let p0 = ((n.start_time_ms as f64 / 1000.0) * p_sr as f64) as usize;
+            let p1 = (((n.start_time_ms + probe_ms) as f64 / 1000.0) * p_sr as f64) as usize;
+            let p_seg = &piano_audio.samples[p0.min(piano_audio.samples.len())
+                ..p1.min(piano_audio.samples.len()).max(p0.min(piano_audio.samples.len()))];
+
+            let v0 = ((n.start_time_ms as f64 / 1000.0) * v_sr as f64) as usize;
+            let v1 = (((n.start_time_ms + probe_ms) as f64 / 1000.0) * v_sr as f64) as usize;
+            let v_seg = &vocals.samples[v0.min(vocals.samples.len())
+                ..v1.min(vocals.samples.len()).max(v0.min(vocals.samples.len()))];
+
+            if p_seg.len() < 32 || v_seg.len() < 32 {
+                return true;
+            }
+
+            let mag_piano = goertzel_peak_mag(p_seg, p_sr, f0);
+            // Check wider ±25 cents window in vocals to capture vibrato and slides.
+            let mag_vocals = goertzel_peak_mag(v_seg, v_sr, f0)
+                .max(goertzel_peak_mag(v_seg, v_sr, f0 * 0.985))
+                .max(goertzel_peak_mag(v_seg, v_sr, f0 * 1.015));
+
+            if mag_vocals < 0.006 {
+                return true;
+            }
+
+            // Overwhelming vocal dominance at this exact pitch & time -> vocal bleed.
+            if mag_vocals > mag_piano * 1.65 {
+                return false;
+            }
+            // Clear vocal dominance without a crisp forte piano strike -> vocal bleed.
+            if mag_vocals > mag_piano * 1.10 && n.velocity < 0.65 {
+                return false;
+            }
+            true
+        })
+        .collect()
 }
 
 /// Drop candidate notes whose local onset window RMS is below `min_local_rms_ratio` of the
@@ -795,6 +871,45 @@ mod tests {
         let kept = filter_silent_notes(notes, &audio, 0.035);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].pitch, 69);
+    }
+
+    #[test]
+    fn filter_vocal_bleed_rejects_vocal_leak_but_keeps_real_piano_notes() {
+        let sr = 44_100u32;
+        let n = sr as usize; // 1.0s
+        let t = |i: usize| i as f32 / sr as f32;
+
+        // Real piano chord note C4 (261.63 Hz) strong in piano stem, absent in vocals.
+        // Vocal melody note A4 (440 Hz) loud in vocals stem (0.40) with faint leak (0.04) in piano stem.
+        let piano_samples: Vec<f32> = (0..n)
+            .map(|i| {
+                0.30 * (std::f32::consts::TAU * 261.63 * t(i)).sin()
+                    + 0.04 * (std::f32::consts::TAU * 440.0 * t(i)).sin()
+            })
+            .collect();
+        let vocal_samples: Vec<f32> = (0..n)
+            .map(|i| 0.40 * (std::f32::consts::TAU * 440.0 * t(i)).sin())
+            .collect();
+
+        let piano_audio = AudioData {
+            samples: piano_samples,
+            sample_rate: sr,
+            duration_secs: 1.0,
+        };
+        let vocals_audio = AudioData {
+            samples: vocal_samples,
+            sample_rate: sr,
+            duration_secs: 1.0,
+        };
+
+        let notes = vec![
+            NoteEvent { pitch: 60, start_time_ms: 100, end_time_ms: 600, velocity: 0.7 }, // real C4 piano
+            NoteEvent { pitch: 69, start_time_ms: 100, end_time_ms: 600, velocity: 0.45 }, // vocal A4 bleed
+        ];
+
+        let filtered = filter_vocal_bleed(notes, &piano_audio, Some(&vocals_audio));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].pitch, 60);
     }
 
     #[test]

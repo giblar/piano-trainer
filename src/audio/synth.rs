@@ -537,6 +537,53 @@ impl SongSynth {
         }
     }
 
+    /// Jump playback immediately to `target_ms`, silencing ringing voices cleanly and
+    /// repositioning the MIDI/note scheduler so audio continues seamlessly from the new position.
+    pub fn seek_ms(&mut self, target_ms: i64) {
+        let clamped_sample = ((target_ms * self.sample_rate as i64) / 1000)
+            .clamp(-(self.sample_rate as i64 * 10), self.end_sample);
+        self.current_sample = clamped_sample;
+
+        match &mut self.engine {
+            SynthEngine::SoundFont {
+                synth,
+                schedule,
+                next_ev_idx,
+                ..
+            } => {
+                // Full reset flushes both active voices AND reverb tail buffers cleanly.
+                synth.reset();
+                synth.process_midi_message(0, 0xB0, 0, 0);
+                synth.process_midi_message(0, 0xC0, 0, 0);
+                synth.process_midi_message(0, 0xB0, 91, 34);
+                synth.process_midi_message(0, 0xB0, 7, 118);
+
+                let idx = schedule.partition_point(|ev| ev.sample_pos < clamped_sample);
+                let mut pedal_down = false;
+                for ev in &schedule[..idx] {
+                    match ev.kind {
+                        MidiScheduleKind::PedalOn => pedal_down = true,
+                        MidiScheduleKind::PedalOff => pedal_down = false,
+                        _ => {}
+                    }
+                }
+                if pedal_down {
+                    synth.process_midi_message(0, 0xB0, 64, 127);
+                }
+                *next_ev_idx = idx;
+            }
+            SynthEngine::Fallback {
+                notes,
+                next_note_idx,
+                voices,
+            } => {
+                voices.clear();
+                let target_u64 = target_ms.max(0) as u64;
+                *next_note_idx = notes.partition_point(|n| n.start_time_ms < target_u64);
+            }
+        }
+    }
+
     /// Render stereo `f32` audio into `left` and `right` (equal length) in `[-1.0, 1.0]`.
     /// Returns `true` once the song and its acoustic release tail have finished.
     pub fn render_stereo(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
@@ -648,6 +695,7 @@ impl SongSynth {
 pub struct DemoPlaybackSession {
     #[allow(dead_code)]
     backend: PlaybackBackendHandle,
+    synth: Arc<Mutex<SongSynth>>,
     song_time_ms: Arc<AtomicI64>,
     finished: Arc<AtomicBool>,
     engine_label: String,
@@ -665,7 +713,7 @@ impl DemoPlaybackSession {
         let song_time_ms = Arc::new(AtomicI64::new(initial_ms));
         let finished = Arc::new(AtomicBool::new(false));
 
-        let (backend, engine_label) = start_playback_backend(
+        let (backend, synth, engine_label) = start_playback_backend(
             notes,
             pedals,
             lead_in_ms,
@@ -676,10 +724,20 @@ impl DemoPlaybackSession {
 
         Ok(Self {
             backend,
+            synth,
             song_time_ms,
             finished,
             engine_label,
         })
+    }
+
+    /// Seek live Demo playback immediately to `target_ms`.
+    pub fn seek_ms(&self, target_ms: i64) {
+        if let Ok(mut s) = self.synth.lock() {
+            s.seek_ms(target_ms);
+            self.song_time_ms.store(s.song_time_ms(), Ordering::Relaxed);
+            self.finished.store(s.is_finished(), Ordering::Relaxed);
+        }
     }
 
     /// Human-readable name of the active piano sound engine (e.g. `"Yamaha Grand Piano (SF2)"`).
@@ -724,7 +782,7 @@ fn start_playback_backend(
     song_time_ms: Arc<AtomicI64>,
     finished: Arc<AtomicBool>,
     wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> Result<(PlaybackBackendHandle, String)> {
+) -> Result<(PlaybackBackendHandle, Arc<Mutex<SongSynth>>, String)> {
     use futures_executor::block_on;
     use pulseaudio::protocol::stream::{BufferAttr, StreamFlags};
     use pulseaudio::protocol::{
@@ -787,6 +845,7 @@ fn start_playback_backend(
     let song_synth = SongSynth::with_pedals(notes, pedals, sample_rate, lead_in_ms);
     let label = song_synth.engine_label().to_string();
     let synth = Arc::new(Mutex::new(song_synth));
+    let synth_cb = Arc::clone(&synth);
 
     let callback = move |buf: &mut [u8]| -> usize {
         if finished.load(Ordering::Relaxed) {
@@ -800,7 +859,7 @@ fn start_playback_backend(
         }
         let mut left = vec![0.0_f32; n_frames];
         let mut right = vec![0.0_f32; n_frames];
-        let done = if let Ok(mut s) = synth.lock() {
+        let done = if let Ok(mut s) = synth_cb.lock() {
             let done = s.render_stereo(&mut left, &mut right);
             song_time_ms.store(s.song_time_ms(), Ordering::Relaxed);
             done
@@ -833,6 +892,7 @@ fn start_playback_backend(
             stream,
             _client: client,
         },
+        synth,
         label,
     ))
 }
@@ -853,7 +913,7 @@ fn start_playback_backend(
     song_time_ms: Arc<AtomicI64>,
     finished: Arc<AtomicBool>,
     wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> Result<(PlaybackBackendHandle, String)> {
+) -> Result<(PlaybackBackendHandle, Arc<Mutex<SongSynth>>, String)> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
     let host = cpal::default_host();
@@ -969,7 +1029,7 @@ fn start_playback_backend(
     stream
         .play()
         .context("Audio output unavailable: failed to start output stream")?;
-    Ok((PlaybackBackendHandle { _stream: stream }, label))
+    Ok((PlaybackBackendHandle { _stream: stream }, synth, label))
 }
 
 #[cfg(test)]
@@ -1051,6 +1111,30 @@ mod tests {
         assert_eq!(at_500.len(), 2);
         assert!(matches!(at_500[0], MidiScheduleKind::NoteOff { pitch: 60 }));
         assert!(matches!(at_500[1], MidiScheduleKind::NoteOn { pitch: 60, .. }));
+    }
+
+    #[test]
+    fn song_synth_seek_jumps_forward_and_backward_cleanly() {
+        let notes = vec![
+            NoteEvent { pitch: 60, start_time_ms: 500, end_time_ms: 900, velocity: 0.8 },
+            NoteEvent { pitch: 67, start_time_ms: 2000, end_time_ms: 2600, velocity: 0.8 },
+        ];
+        let mut synth = SongSynth::new(notes, 48_000, 500);
+        synth.seek_ms(1950);
+        assert_eq!(synth.song_time_ms(), 1950);
+
+        let mut buf = vec![0.0_f32; 4800]; // 100ms across 2000ms G4 onset
+        synth.render_samples(&mut buf);
+        let peak = buf.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+        assert!(peak > 0.02, "expected G4 audio after forward seek, peak={peak}");
+
+        // Seek back before first note -> silence again until 500ms.
+        synth.seek_ms(100);
+        assert_eq!(synth.song_time_ms(), 100);
+        let mut quiet = vec![0.0_f32; 2400]; // 50ms -> 150ms (before 500ms)
+        synth.render_samples(&mut quiet);
+        let quiet_peak = quiet.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+        assert!(quiet_peak < 1e-4, "expected silence after rewinding before first note, peak={quiet_peak}");
     }
 
     #[test]

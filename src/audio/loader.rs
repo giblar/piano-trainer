@@ -14,6 +14,14 @@ use thiserror::Error;
 
 use crate::types::AudioData;
 
+/// Decoded stereo `f32` PCM audio (mono files are duplicated cleanly to both channels).
+#[derive(Debug, Clone)]
+pub struct StereoAudioData {
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+    pub sample_rate: u32,
+}
+
 /// Supported audio file extensions (lowercase).
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["wav", "mp3", "flac"];
 
@@ -192,6 +200,127 @@ pub fn load_audio(path: &Path) -> Result<AudioData, AudioLoadError> {
         samples: mono_samples,
         sample_rate,
         duration_secs,
+    })
+}
+
+/// Load a local WAV, MP3, or FLAC audio file preserving stereo L/R channels
+/// (required by stereo stem-separation networks such as HTDemucs 6-stem).
+pub fn load_audio_stereo(path: &Path) -> Result<StereoAudioData, AudioLoadError> {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if !is_supported_extension(path) {
+            return Err(AudioLoadError::UnsupportedFormat {
+                ext: ext.to_string(),
+            });
+        }
+    }
+
+    let file = File::open(path).map_err(|source| AudioLoadError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(&ext.to_ascii_lowercase());
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| AudioLoadError::Probe(e.to_string()))?;
+    let mut format = probed.format;
+
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or(AudioLoadError::NoAudioTrack)?;
+
+    let track_id = track.id;
+    let mut sample_rate = track.codec_params.sample_rate;
+    let mut channels = track.codec_params.channels.map(|c| c.count());
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| AudioLoadError::DecoderInit(e.to_string()))?;
+
+    let mut left: Vec<f32> = Vec::new();
+    let mut right: Vec<f32> = Vec::new();
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(err) => return Err(AudioLoadError::Decode(err.to_string())),
+        };
+
+        if packet.track_id() != track_id {
+            continue;
+        }
+
+        let decoded = match decoder.decode(&packet) {
+            Ok(buf) => buf,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(err) => return Err(AudioLoadError::Decode(err.to_string())),
+        };
+
+        let spec = *decoded.spec();
+        if sample_rate.is_none() {
+            sample_rate = Some(spec.rate);
+        }
+        let ch = spec.channels.count().max(1);
+        if channels.is_none() {
+            channels = Some(ch);
+        }
+
+        let buf = sample_buf
+            .get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+        if buf.capacity() < decoded.frames() * ch {
+            *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        }
+
+        buf.copy_interleaved_ref(decoded);
+        let interleaved = buf.samples();
+        if ch == 1 {
+            left.extend_from_slice(interleaved);
+            right.extend_from_slice(interleaved);
+        } else {
+            for frame in interleaved.chunks_exact(ch) {
+                left.push(frame[0]);
+                right.push(frame[1]);
+            }
+        }
+    }
+
+    let sample_rate = sample_rate.ok_or(AudioLoadError::MissingTrackMetadata)?;
+    let _channels = channels.ok_or(AudioLoadError::MissingTrackMetadata)?;
+    if left.is_empty() {
+        return Err(AudioLoadError::EmptyAudio);
+    }
+
+    Ok(StereoAudioData {
+        left,
+        right,
+        sample_rate,
     })
 }
 

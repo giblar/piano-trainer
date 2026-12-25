@@ -265,11 +265,13 @@ pub fn spawn_full_analysis(
 
             emit(TranscriptionEvent::LoadedDuration(decoded.duration_secs));
 
-            // Stage 1: Piano isolation (0.05..0.52 when enabled).
-            let (analysis_audio, tx_start, tx_span) = if isolate_piano {
+            // Stage 1: Dedicated 6-Stem AI Piano Isolation (0.05..0.52 when enabled).
+            // Extracts both the dedicated `piano` stem and the time-aligned `vocals` stem
+            // so vocal melody bleed can be cross-checked and removed.
+            let (analysis_audio, vocals_audio, tx_start, tx_span) = if isolate_piano {
                 let tx_iso = tx.clone();
                 let wake_iso = wake_ui.clone();
-                match isolate::isolate_piano_stem(&path, move |stage, p| {
+                match isolate::isolate_piano_with_vocals(&path, move |stage, p| {
                     let _ = tx_iso.send(TranscriptionEvent::Progress {
                         fraction: 0.05 + p.clamp(0.0, 1.0) * 0.47,
                         stage: stage.to_string(),
@@ -278,7 +280,7 @@ pub fn spawn_full_analysis(
                         wake();
                     }
                 }) {
-                    Ok(isolated) => (isolated, 0.52_f32, 0.46_f32),
+                    Ok(stems) => (stems.piano, stems.vocals, 0.52_f32, 0.46_f32),
                     Err(err) => {
                         eprintln!(
                             "AI piano isolation unavailable ({err}); falling back to offline DSP band filter"
@@ -287,7 +289,12 @@ pub fn spawn_full_analysis(
                             fraction: 0.12,
                             stage: "Offline mode: filtering piano band (DSP)...".to_string(),
                         });
-                        (isolate::condition_piano_band(&decoded), 0.15_f32, 0.82_f32)
+                        (
+                            isolate::condition_piano_band(&decoded),
+                            None,
+                            0.15_f32,
+                            0.82_f32,
+                        )
                     }
                 }
             } else {
@@ -295,7 +302,12 @@ pub fn spawn_full_analysis(
                     fraction: 0.08,
                     stage: "Conditioning piano frequency band...".to_string(),
                 });
-                (isolate::condition_piano_band(&decoded), 0.10_f32, 0.87_f32)
+                (
+                    isolate::condition_piano_band(&decoded),
+                    None,
+                    0.10_f32,
+                    0.87_f32,
+                )
             };
 
             // Warm up / cache the sampled Yamaha Grand Piano SoundFont in the background
@@ -310,8 +322,8 @@ pub fn spawn_full_analysis(
                     });
             }
 
-            // Stage 2: Dedicated High-Res Piano AI (ByteDance CRNN note+pedal ONNX),
-            // falling back cleanly to tuned Basic Pitch + waveform verification if offline/unavailable.
+            // Stage 2: Dedicated High-Res Piano AI (ByteDance CRNN note+pedal ONNX)
+            // + cross-stem vocal-bleed rejection, falling back to Basic Pitch if offline.
             let tx_hi = tx.clone();
             let wake_hi = wake_ui.clone();
             let hi_res = piano_onnx::transcribe_piano_onnx(
@@ -330,11 +342,21 @@ pub fn spawn_full_analysis(
 
             match hi_res {
                 Ok(res) if !res.notes.is_empty() => {
-                    emit(TranscriptionEvent::Finished {
-                        notes: res.notes,
-                        pedals: res.pedals,
-                    });
-                    return;
+                    let clean_notes = piano_onnx::filter_vocal_bleed(
+                        res.notes,
+                        &analysis_audio,
+                        vocals_audio.as_ref(),
+                    );
+                    if !clean_notes.is_empty() {
+                        emit(TranscriptionEvent::Finished {
+                            notes: clean_notes,
+                            pedals: res.pedals,
+                        });
+                        return;
+                    }
+                    eprintln!(
+                        "Vocal-bleed filter removed all candidates; trying Basic Pitch fallback..."
+                    );
                 }
                 Ok(_) => {
                     eprintln!(
@@ -348,12 +370,12 @@ pub fn spawn_full_analysis(
                 }
             }
 
-            // Fallback: Piano-tuned Basic Pitch + waveform verification.
+            // Fallback: Piano-tuned Basic Pitch + waveform verification + vocal-bleed rejection.
             let tx_bp = tx.clone();
             let wake_bp = wake_ui.clone();
             let result = transcribe_audio_with_progress(&analysis_audio, move |p| {
                 let stage = if p >= 0.98 {
-                    "Refining piano notes (de-ghosting & stability filter)...".to_string()
+                    "Refining piano notes (de-ghosting & vocal rejection)...".to_string()
                 } else {
                     "Transcribing piano notes (Basic Pitch fallback)...".to_string()
                 };
@@ -367,10 +389,17 @@ pub fn spawn_full_analysis(
             });
 
             match result {
-                Ok(notes) => emit(TranscriptionEvent::Finished {
-                    notes,
-                    pedals: Vec::new(),
-                }),
+                Ok(notes) => {
+                    let clean_notes = piano_onnx::filter_vocal_bleed(
+                        notes,
+                        &analysis_audio,
+                        vocals_audio.as_ref(),
+                    );
+                    emit(TranscriptionEvent::Finished {
+                        notes: clean_notes,
+                        pedals: Vec::new(),
+                    });
+                }
                 Err(err) => emit(TranscriptionEvent::Failed(err.to_string())),
             }
         })
